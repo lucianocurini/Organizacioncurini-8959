@@ -550,6 +550,113 @@ export function accumulateRemittanceContribution(contribution: RemittanceContrib
   }
 }
 
+// ─── Rendido por medio de pago (dinero propio) ─────────────────────────────
+//
+// rendidoPorMetodo (arriba) reparte lo rendido según las allocations: el
+// medio con que se COBRÓ cada pago individual, o el medio contable elegido
+// para las partidas de un lote. No dice cómo se le pagó a la compañía.
+// rendidoPorMedioDePago reparte el MISMO dinero propio (mismo total, sin
+// cambiar ningún total de Caja) según el desglose que se declaró al rendir
+// ("Cómo se paga a la compañía"), pero solo cuando ese desglose se puede
+// verificar:
+//   1. la rendición no mezcla dinero directo a compañía (ni en sus
+//      allocations ni en el desglose: transferencia_compania/link_pago);
+//   2. el desglose solo usa efectivo/transferencia/cheque (una clave
+//      pronto_pago o desconocida no dice con qué medio se pagó);
+//   3. el desglose suma al centavo el dinero propio rendido;
+//   4. lo declarado en cheque coincide con las entregas físicas registradas
+//      de cheques de cartera (check_deliveries) — sin entregas, cheque = 0.
+// Si algo no se cumple, el dinero propio de esa rendición va entero a "Sin
+// medio verificable": NUNCA se le asigna un medio desde las allocations ni se
+// reparte por aproximación. El recargo Pronto Pago ya está adentro de esos
+// importes; se informa aparte como "de los cuales, recargo", sin sumarlo dos veces.
+
+export type MedioDePago = "efectivo" | "transferencia" | "cheque";
+
+export interface RemittanceForMedioDePago {
+  contribution: RemittanceContribution;
+  /** remittances.payment_breakdown crudo (JSON, en pesos). */
+  paymentBreakdownRaw: string;
+  /** Suma de check_deliveries de esta rendición (centavos). */
+  deliveredChequeCents: number;
+}
+
+export type MedioDePagoUnverifiableReason =
+  | "mezcla_directo_compania"
+  | "clave_sin_medio"
+  | "no_coincide_con_lo_rendido"
+  | "cheque_sin_entregas_registradas";
+
+export interface MedioDePagoClassification {
+  /** Dinero propio de la rendición (centavos) — el mismo que suma rendidoPorMetodo. */
+  ownCents: number;
+  recargoCents: number;
+  verified: boolean;
+  byMedioCents: Record<MedioDePago, number>;
+  reason: MedioDePagoUnverifiableReason | null;
+}
+
+const MEDIOS_DE_PAGO: ReadonlyArray<MedioDePago> = ["efectivo", "transferencia", "cheque"];
+
+export function classifyRemittanceMedioDePago(r: RemittanceForMedioDePago): MedioDePagoClassification | null {
+  const c = r.contribution;
+  if (c.state === "zero" || c.state === "inconsistent") return null; // no aportan a lo rendido
+  const ownCents = c.contributionOwnCents;
+  const recargoCents = c.breakdown.recargosProntoPagoCents;
+  if (ownCents === 0) return null; // solo dinero directo a compañía: no hay dinero propio que repartir
+
+  const byMedioCents: Record<MedioDePago, number> = { efectivo: 0, transferencia: 0, cheque: 0 };
+  const unverified = (reason: MedioDePagoUnverifiableReason): MedioDePagoClassification =>
+    ({ ownCents, recargoCents, verified: false, byMedioCents: { efectivo: 0, transferencia: 0, cheque: 0 }, reason });
+
+  if (c.contributionDirectCompaniaCents !== 0) return unverified("mezcla_directo_compania");
+
+  const raw = parseLegacyPaymentBreakdown(r.paymentBreakdownRaw);
+  for (const [key, rawValue] of Object.entries(raw)) {
+    const cents = Math.round((Number(rawValue) || 0) * 100);
+    if (cents === 0) continue;
+    if (key === "transferencia_compania" || key === "link_pago") return unverified("mezcla_directo_compania");
+    if (!(MEDIOS_DE_PAGO as readonly string[]).includes(key)) return unverified("clave_sin_medio");
+    byMedioCents[key as MedioDePago] += cents;
+  }
+
+  const declaredCents = byMedioCents.efectivo + byMedioCents.transferencia + byMedioCents.cheque;
+  if (declaredCents !== ownCents) return unverified("no_coincide_con_lo_rendido");
+  if (byMedioCents.cheque !== r.deliveredChequeCents) return unverified("cheque_sin_entregas_registradas");
+
+  return { ownCents, recargoCents, verified: true, byMedioCents, reason: null };
+}
+
+export interface MedioDePagoAccumulator {
+  byMedioCents: Record<MedioDePago, number>;
+  sinMedioVerificableCents: number;
+  sinMedioVerificableCount: number;
+  sinMedioVerificableByReason: Partial<Record<MedioDePagoUnverifiableReason, number>>;
+  recargoCents: number;
+  totalCents: number;
+}
+
+export function emptyMedioDePagoAccumulator(): MedioDePagoAccumulator {
+  return {
+    byMedioCents: { efectivo: 0, transferencia: 0, cheque: 0 },
+    sinMedioVerificableCents: 0, sinMedioVerificableCount: 0, sinMedioVerificableByReason: {},
+    recargoCents: 0, totalCents: 0,
+  };
+}
+
+export function accumulateMedioDePago(cls: MedioDePagoClassification | null, acc: MedioDePagoAccumulator): void {
+  if (!cls) return;
+  acc.totalCents += cls.ownCents;
+  acc.recargoCents += cls.recargoCents;
+  if (cls.verified) {
+    for (const m of MEDIOS_DE_PAGO) acc.byMedioCents[m] += cls.byMedioCents[m];
+    return;
+  }
+  acc.sinMedioVerificableCents += cls.ownCents;
+  acc.sinMedioVerificableCount++;
+  acc.sinMedioVerificableByReason[cls.reason!] = (acc.sinMedioVerificableByReason[cls.reason!] ?? 0) + 1;
+}
+
 // ─── Fase 2C — Caja total incluyendo cuenta corriente de asegurados ────────
 //
 // cajaNeta (dinero real físicamente en la oficina, pendiente de rendir) =

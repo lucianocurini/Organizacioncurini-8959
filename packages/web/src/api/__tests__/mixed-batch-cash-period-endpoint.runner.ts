@@ -220,8 +220,15 @@ async function main(): Promise<void> {
     return r.body as any[];
   }
   async function render(items: Array<{ source: string; sourceId: number; amount: number; paymentMethod: string }>) {
+    // Etapa 2 (cheques, bloque 2): el medio Cheque del desglose exige elegir
+    // cheques físicos de cartera. Estos casos prueban el medio de rendición de
+    // cada partida (paymentMethod, que sigue pudiendo ser "cheque"), no la
+    // entrega de cheques: el desglose declara ese importe como transferencia.
     const byMethod: Record<string, number> = {};
-    for (const i of items) byMethod[i.paymentMethod] = (byMethod[i.paymentMethod] ?? 0) + i.amount;
+    for (const i of items) {
+      const key = i.paymentMethod === "cheque" ? "transferencia" : i.paymentMethod;
+      byMethod[key] = (byMethod[key] ?? 0) + i.amount;
+    }
     return call("POST", "/remittances", {
       date: PAYMENT_DATE, canal: "directo", paymentBreakdown: byMethod,
       items: items.map((i) => ({ ...i, debtorStatus: "pagado", clientName: "x", policyNumber: "x", companyName: "x" })),

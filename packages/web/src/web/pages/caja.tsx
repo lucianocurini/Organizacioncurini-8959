@@ -26,6 +26,7 @@ import {
   buildCajaPendingCobranzaRows, createLatestRequestTracker, filterPendingCashItems, formatAdeudadoOrigin, loadCajaRemittancePending,
 } from "@/lib/caja-cobrados";
 import { describeCashPeriodPendingItem, formatCuotasCount } from "@/lib/rendicion-pending";
+import { CheckPortfolioPanel } from "@/components/payments/CheckPortfolio";
 import { toArgentinaCalendarDay } from "../../lib/dates/argentina-date";
 import {
   ComposedChart,
@@ -713,6 +714,7 @@ export default function CajaPage() {
     estadisticas: true,
     cobrados: true,
     cartera: false,
+    chequesCartera: true,
     adeudados: true,
     cuentaCorriente: true,
     comisiones: true,
@@ -1131,7 +1133,8 @@ export default function CajaPage() {
                   <p className="text-xs text-white/30 uppercase tracking-wider mb-1 font-medium">Cuentas propias — pendiente de rendir por medio de cobro</p>
                   <p className="text-[11px] text-white/30 mb-2" data-testid="caja-cartera-pending-note">
                     Importes cobrados que todavía falta rendir, según el medio con que se cobraron. En un lote, lo pendiente se reparte
-                    entre sus medios en proporción a lo que falta rendir: no es el detalle de cheques físicos en la oficina.
+                    entre sus medios en proporción a lo que falta rendir: no es el detalle de cheques físicos en la oficina
+                    (eso está en «Cartera de cheques»).
                   </p>
                   <div className="grid grid-cols-3 gap-3">
                     <div className="bg-green-900/20 border border-green-500/20 rounded-lg px-4 py-3">
@@ -1224,6 +1227,17 @@ export default function CajaPage() {
             ) : (
               <div className="p-8 text-center text-white/30 text-sm">Cargando...</div>
             )}
+          </Section>
+
+          {/* ─── Cartera física de cheques (Migración 0038) ─────────────────── */}
+          <Section
+            title="Cartera de cheques"
+            open={sections.chequesCartera}
+            onToggle={() => toggleSection("chequesCartera")}
+          >
+            <div className="px-5 pb-5">
+              <CheckPortfolioPanel client={api} />
+            </div>
           </Section>
 
           {/* ─── Resumen Caja Propia ───────────────────────────────────────── */}
