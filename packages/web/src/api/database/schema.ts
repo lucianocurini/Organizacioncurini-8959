@@ -286,6 +286,37 @@ export const receivedChecks = sqliteTable("received_checks", {
   createdBy: integer("created_by").references(() => users.id),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  // Migración 0038 — custodia física. NULL = recibido después de 0038 (en
+  // cartera sin verificación); 'pendiente' = histórico que figuraba en
+  // cartera, "A verificar" hasta confirmar que está; 'verificado' = confirmado.
+  // Ver src/lib/payments/check-custody.ts.
+  custodyVerification: text("custody_verification"),
+  custodyVerifiedAt: integer("custody_verified_at", { mode: "timestamp" }),
+  custodyVerifiedBy: integer("custody_verified_by").references(() => users.id),
+});
+
+// Migración 0038 (Etapa 2, bloque 2) — entrega física de un cheque de cartera
+// a una compañía al confirmar una rendición. Compañía, número y fecha quedan
+// copiados; remittanceId pasa a null si la rendición se elimina.
+// status: entregado -> devolucion_pendiente (rendición anulada, el cheque
+// sigue fuera de cartera) -> devuelto (devolución física confirmada). Índice
+// único parcial ux_check_deliveries_active_check: a lo sumo UNA entrega
+// activa (entregado | devolucion_pendiente) por cheque.
+export const checkDeliveries = sqliteTable("check_deliveries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  receivedCheckId: integer("received_check_id").notNull().references(() => receivedChecks.id),
+  remittanceId: integer("remittance_id").references(() => remittances.id),
+  remittanceNumber: integer("remittance_number").notNull(),
+  companyId: integer("company_id").notNull().references(() => companies.id),
+  companyName: text("company_name").notNull(),
+  deliveredOn: text("delivered_on").notNull(),
+  amountCents: integer("amount_cents").notNull(),
+  status: text("status").notNull().default("entregado"),
+  remittanceCancelledAt: integer("remittance_cancelled_at", { mode: "timestamp" }),
+  returnedAt: integer("returned_at", { mode: "timestamp" }),
+  returnedBy: integer("returned_by").references(() => users.id),
+  createdBy: integer("created_by").references(() => users.id),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
 export const deliveries = sqliteTable("deliveries", {

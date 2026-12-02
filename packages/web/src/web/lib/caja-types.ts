@@ -118,11 +118,29 @@ export interface AdeudadoDetalleItem {
   estado: "pendiente";
 }
 
+// Dinero propio rendido, repartido según cómo se le pagó a la compañía (desglose
+// verificable de cada rendición). Mismo total que rendidoPorMetodo.total; lo que
+// no se puede verificar va a sinMedioVerificable. deLosCualesRecargo es la parte
+// de recargo Pronto Pago ya incluida en estos importes (no se suma de nuevo).
+export interface RendidoPorMedioDePago {
+  efectivo: number;
+  transferencia: number;
+  cheque: number;
+  sinMedioVerificable: {
+    importe: number;
+    rendiciones: number;
+    porMotivo: Partial<Record<"mezcla_directo_compania" | "clave_sin_medio" | "no_coincide_con_lo_rendido" | "cheque_sin_entregas_registradas", number>>;
+  };
+  deLosCualesRecargo: number;
+  total: number;
+}
+
 export interface CashSummary {
   cartera: CarteraPropia;
   directoCompania: DirectoCompania;
   cajaNeta: CarteraPropia;
   rendidoPorMetodo: RendidoPorMetodo;
+  rendidoPorMedioDePago: RendidoPorMedioDePago;
   rendidoDirectoCompania: RendidoDirectoCompania;
   allocationsModel: AllocationsModel;
   carteraInconsistencias: CarteraInconsistencyDTO[];

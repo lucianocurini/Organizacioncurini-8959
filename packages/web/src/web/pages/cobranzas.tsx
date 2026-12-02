@@ -40,6 +40,10 @@ import {
   describeCashPeriodPendingItem, formatCuotasCount, countRendicionCuotas,
 } from "@/lib/rendicion-pending";
 import { computeRendicionSurcharge } from "@/lib/rendicion-surcharge";
+import { RendicionChequesPicker } from "@/components/payments/RendicionChequesPicker";
+import {
+  type AvailableCheck, chequeSelectionError, defaultDeliveryCompanyId, destinationAmountCents, sumCheckCents,
+} from "@/lib/rendicion-checks";
 import { SURCHARGE_AMOUNT } from "../../lib/payments/batches";
 import {
   type CashPeriodGroup, type CashPeriodSearchRow,
@@ -2199,9 +2203,18 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   const [canal, setCanal] = useState("directo");
   const [date, setDate] = useState(toArgentinaCalendarDay());
   const [notes, setNotes] = useState("");
-  const [breakdown, setBreakdown] = useState({ efectivo: "", transferencia: "", cheque: "" });
+  // El medio Cheque no se tipea: es la suma de los cheques de cartera elegidos.
+  const [breakdown, setBreakdown] = useState({ efectivo: "", transferencia: "" });
   const [debtorItems, setDebtorItems] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
+
+  // Cheques de cartera para entregar en esta rendición (Etapa 2, bloque 2).
+  const [availableChecks, setAvailableChecks] = useState<AvailableCheck[] | null>(null);
+  const [availableChecksError, setAvailableChecksError] = useState(false);
+  const [selectedCheckIds, setSelectedCheckIds] = useState<number[]>([]);
+  const [companiesList, setCompaniesList] = useState<Array<{ id: number; name: string }>>([]);
+  const [deliveryCompanyId, setDeliveryCompanyId] = useState<number | null>(null);
+  const [deliveryCompanyTouched, setDeliveryCompanyTouched] = useState(false);
 
   // Medio de rendición: independiente del medio de cobro original (ver
   // rendicion-pending.ts). Se aplica a TODOS los ítems seleccionados al
@@ -2230,6 +2243,20 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   useEffect(() => {
     api.get("/api/remittances/pending").then(d => { setPending(d); setLoadingPending(false); });
   }, []);
+
+  // Al pasar al paso de medios: cheques disponibles en cartera (se recargan
+  // cada vez, así no se ofrece uno que otra persona acaba de usar) y compañías.
+  useEffect(() => {
+    if (step !== "pago") return;
+    setAvailableChecksError(false);
+    api.get("/api/remittances/available-checks")
+      .then((d: AvailableCheck[]) => {
+        setAvailableChecks(d);
+        setSelectedCheckIds(prev => prev.filter(id => d.some(c => c.id === id)));
+      })
+      .catch(() => { setAvailableChecks([]); setAvailableChecksError(true); });
+    api.get("/api/companies").then((d: any[]) => setCompaniesList(d.map(c => ({ id: c.id, name: c.name })))).catch(() => setCompaniesList([]));
+  }, [step]);
 
   useEffect(() => {
     if (!showInstallmentSearch) return;
@@ -2308,8 +2335,9 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   const selectedCobradas = pendingVisible.filter((i: any) => isPendingItemSelectable(i) && selected.has(key(i)));
   const selectedItems = [...selectedCobradas, ...manualItems, ...installmentItems];
   const totalSeleccionado = selectedItems.reduce((s, i) => s + i.amount, 0);
-  const totalBreakdown = (Number(breakdown.efectivo) || 0) + (Number(breakdown.transferencia) || 0) +
-    (Number(breakdown.cheque) || 0);
+  const selectedChecks = (availableChecks ?? []).filter(c => selectedCheckIds.includes(c.id));
+  const chequeTotalCents = sumCheckCents(selectedChecks);
+  const totalBreakdown = (Number(breakdown.efectivo) || 0) + (Number(breakdown.transferencia) || 0) + chequeTotalCents / 100;
   // Recargos ya registrados suman su importe guardado; deudas manuales
   // Rivadavia, el SURCHARGE_AMOUNT vigente — mismo criterio que POST /remittances.
   const surchargeSummary = computeRendicionSurcharge({ canal, selectedCobradas, manualItems });
@@ -2317,6 +2345,23 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   const totalSurchargeCount = surchargeSummary.count;
   const autoSurchargeTotal = surchargeSummary.total;
   const expectedTotal = totalSeleccionado + autoSurchargeTotal;
+  // Con cheques la suma de los medios debe coincidir al centavo; sin cheques
+  // se mantiene la tolerancia histórica de $1.
+  const breakdownMismatch = selectedChecks.length > 0
+    ? Math.round(totalBreakdown * 100) !== Math.round(expectedTotal * 100)
+    : Math.abs(totalBreakdown - expectedTotal) > 1;
+  const deliveryCompanyName = companiesList.find(c => c.id === deliveryCompanyId)?.name ?? null;
+  const deliveryDestinationCents = destinationAmountCents(selectedItems, deliveryCompanyName, canal === "pronto_pago" ? autoSurchargeTotal : 0);
+  const chequesError = chequeSelectionError({
+    selectedTotalCents: chequeTotalCents, companyId: deliveryCompanyId, companyName: deliveryCompanyName, destinationCents: deliveryDestinationCents,
+  });
+
+  // Compañía de destino propuesta: la única de las partidas, salvo que el
+  // usuario ya haya elegido otra.
+  useEffect(() => {
+    if (!deliveryCompanyTouched) setDeliveryCompanyId(defaultDeliveryCompanyId(selectedItems, companiesList));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companiesList, selected, manualItems, installmentItems, deliveryCompanyTouched]);
 
   // Cuántos de los ítems seleccionados son hijos de lote (el medio de
   // rendición elegido SÍ reemplaza su instrumento contable real, Migración
@@ -2368,12 +2413,17 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
 
   async function save() {
     if (selectedItems.length === 0) { toast.error("Seleccioná al menos una cuota"); return; }
+    if (chequesError) { toast.error(chequesError); return; }
+    if (selectedChecks.length > 0 && breakdownMismatch) {
+      toast.error("La suma de los medios debe coincidir exactamente con el total a rendir.");
+      return;
+    }
     setSaving(true);
     try {
       const bd: Record<string, number> = {};
       if (Number(breakdown.efectivo) > 0) bd.efectivo = Number(breakdown.efectivo);
       if (Number(breakdown.transferencia) > 0) bd.transferencia = Number(breakdown.transferencia);
-      if (Number(breakdown.cheque) > 0) bd.cheque = Number(breakdown.cheque);
+      if (chequeTotalCents > 0) bd.cheque = chequeTotalCents / 100;
 
       // El medio de rendición elegido por el usuario se aplica a TODOS los
       // ítems de este payload — attachRendicionMethod nunca deja pasar el
@@ -2417,6 +2467,8 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
         paymentBreakdown: bd,
         prontoPagoSurcharge: canal === "pronto_pago" ? SURCHARGE_AMOUNT : 0,
         items: itemsPayload,
+        // La entrega de los cheques se registra en la misma transacción que la rendición.
+        ...(selectedChecks.length > 0 ? { deliveredCheckIds: selectedChecks.map(c => c.id), deliveryCompanyId } : {}),
       });
       toast.success("Rendición registrada");
       onSaved();
@@ -2808,9 +2860,13 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                 </div>
               )}
 
-              {/* Medio de rendición — independiente del medio de cobro original */}
-              <div>
-                <label className="text-xs text-white/50 mb-1 block">Medio de rendición *</label>
+              {/* Medio contable de la partida — independiente del medio de cobro
+                  original y de los cheques físicos que se entregan (abajo). */}
+              <div data-testid="rendicion-medio-contable">
+                <label className="text-xs text-white/50 mb-1 block">Medio contable de la partida *</label>
+                <p className="text-xs text-yellow-300/80 mb-1" data-testid="rendicion-medio-contable-aviso">
+                  Esto no mueve cheques de cartera. Para entregar cheques físicos, elegilos en «Cheques de cartera a entregar».
+                </p>
                 <select value={rendicionMethod}
                   onChange={e => { setRendicionMethod(e.target.value); setRendicionMethodTouched(true); }}
                   className="w-full px-3 py-2 bg-[#0a0f1e] border border-white/10 rounded-lg text-sm text-white focus:outline-none focus:border-blue-500">
@@ -2819,8 +2875,8 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                   ))}
                 </select>
                 <p className="text-xs text-white/30 mt-1">
-                  Cómo Curini le rinde esta plata a la compañía — no tiene por qué coincidir con el medio con el que
-                  se cobró originalmente (ej. cobrado con cheque, rendido por transferencia).
+                  Con qué medio queda asentada cada partida en la rendición. No tiene por qué coincidir con el medio con el que
+                  se cobró, ni con lo que efectivamente recibe la compañía (eso es «Cómo se paga a la compañía», más abajo).
                 </p>
                 {batchChildSelectedCount > 0 && (
                   <p className="text-xs text-indigo-300/80 mt-1">
@@ -2851,7 +2907,6 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                   {([
                     { k: "efectivo", label: "Efectivo", color: "text-green-400" },
                     { k: "transferencia", label: "Transferencia", color: "text-blue-400" },
-                    { k: "cheque", label: "Cheque", color: "text-yellow-400" },
                   ] as { k: keyof typeof breakdown; label: string; color: string }[]).map(({ k, label, color }) => (
                     <div key={k}>
                       <label className={cn("text-xs mb-1 block", color)}>{label}</label>
@@ -2863,12 +2918,29 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                       </div>
                     </div>
                   ))}
+                  <div>
+                    <label className="text-xs mb-1 block text-yellow-400">Cheque</label>
+                    <div className="px-2 py-1.5 bg-white/5 border border-white/10 rounded-lg text-sm text-white/80" data-testid="rendicion-cheque-amount">
+                      {fmt(chequeTotalCents / 100)}
+                    </div>
+                    <p className="text-[11px] text-white/30 mt-0.5">Suma de los cheques elegidos abajo</p>
+                  </div>
                 </div>
+                <RendicionChequesPicker
+                  available={availableChecks}
+                  loadError={availableChecksError}
+                  selectedIds={selectedCheckIds}
+                  onChangeSelected={setSelectedCheckIds}
+                  companies={companiesList}
+                  companyId={deliveryCompanyId}
+                  onChangeCompany={(id) => { setDeliveryCompanyId(id); setDeliveryCompanyTouched(true); }}
+                  destinationCents={deliveryDestinationCents}
+                />
                 <div className="mt-3 flex justify-between items-center text-sm">
                   <span className="text-white/40">Total a rendir:</span>
-                  <span className={cn("font-bold", Math.abs(totalBreakdown - expectedTotal) > 1 ? "text-red-400" : "text-green-400")}>
+                  <span className={cn("font-bold", breakdownMismatch ? "text-red-400" : "text-green-400")} data-testid="rendicion-breakdown-total">
                     {fmt(totalBreakdown)}
-                    {Math.abs(totalBreakdown - expectedTotal) > 1 && (
+                    {breakdownMismatch && (
                       <span className="text-xs font-normal text-red-400/70 ml-2">(esperado: {fmt(expectedTotal)})</span>
                     )}
                   </span>
@@ -2937,7 +3009,8 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                 className="px-4 py-2 border border-white/10 text-white/60 hover:text-white text-sm rounded-lg transition-all">
                 ← Volver
               </button>
-              <button onClick={save} disabled={saving}
+              <button onClick={save} disabled={saving || chequesError != null || (selectedChecks.length > 0 && breakdownMismatch)}
+                data-testid="rendicion-confirm"
                 className="flex items-center gap-2 px-4 py-2 bg-green-600 hover:bg-green-500 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50">
                 {saving ? "Guardando..." : "Confirmar Rendición"}
               </button>
@@ -2950,7 +3023,7 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
 }
 
 // ─── Tab Rendiciones ──────────────────────────────────────────────────────────
-function RendicionesTab() {
+export function RendicionesTab() {
   const { user } = useAuth();
   const [rendiciones, setRendiciones] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -2995,9 +3068,18 @@ function RendicionesTab() {
   }
 
   async function handleDelete(id: number) {
-    if (!confirm("¿Eliminar esta rendición? Las cuotas volverán a estar pendientes de rendir.")) return;
-    await api.delete(`/api/remittances/${id}`);
-    toast.success("Rendición eliminada");
+    const rem = rendiciones.find((r: any) => r.id === id);
+    const checksCount = rem?.deliveredChecks?.length ?? 0;
+    const checksNote = checksCount === 1
+      ? " El cheque entregado NO vuelve solo a cartera: queda con devolución pendiente hasta que confirmes en Caja que la compañía lo devolvió."
+      : checksCount > 1
+        ? ` Los ${checksCount} cheques entregados NO vuelven solos a cartera: quedan con devolución pendiente hasta que confirmes en Caja que la compañía los devolvió.`
+        : "";
+    if (!confirm(`¿Eliminar esta rendición? Las cuotas volverán a estar pendientes de rendir.${checksNote}`)) return;
+    const res = await api.delete(`/api/remittances/${id}`);
+    toast.success(res?.checksPendingReturn > 0
+      ? `Rendición eliminada. ${res.checksPendingReturn} cheque(s) con devolución pendiente.`
+      : "Rendición eliminada");
     load();
   }
 
@@ -3086,6 +3168,14 @@ function RendicionesTab() {
                   </div>
                 </div>
 
+                {/* Cheques de cartera entregados en esta rendición */}
+                {r.deliveredChecks?.length > 0 && (
+                  <div className="px-4 pb-2 text-xs text-yellow-300/80" data-testid={`rendicion-${r.id}-delivered-checks`}>
+                    Cheques entregados a {r.deliveredChecks[0].companyName}:{" "}
+                    {r.deliveredChecks.map((c: any) => `${c.bankName} N° ${c.checkNumber} (${fmt(c.amountCents / 100)})`).join(" · ")}
+                  </div>
+                )}
+
                 {/* Detalle expandido */}
                 {isExp && (
                   <div className="border-t border-[#1f2937] px-4 py-3">
@@ -3094,6 +3184,17 @@ function RendicionesTab() {
                       <p className="text-xs text-white/30 text-center py-2">Cargando...</p>
                     ) : (
                       <div className="space-y-1">
+                        {!(r.deliveredChecks?.length > 0) && items.some((i: any) => i.paymentMethod === "cheque") && (
+                          <p className="text-[11px] text-white/40 mb-1" data-testid={`rendicion-${r.id}-no-physical-checks`}>
+                            No se entregaron cheques de cartera en esta rendición: «Cheque» en una partida es solo su medio contable.
+                            Lo que recibió la compañía figura arriba ({Object.entries(bd).filter(([, v]) => Number(v) > 0).map(([m]) => BREAKDOWN_LABELS[m] || m).join(", ") || "sin medios"}).
+                          </p>
+                        )}
+                        <div className="flex items-center gap-3 text-[10px] uppercase tracking-wider text-white/30 pb-1 border-b border-white/5">
+                          <span className="flex-1">Partida</span>
+                          <span className="shrink-0">Medio contable</span>
+                          <span className="shrink-0 w-24 text-right">Importe</span>
+                        </div>
                         {items.map((item: any) => (
                           <div key={item.id} className="flex items-center gap-3 py-1.5 border-b border-white/5 last:border-0">
                             <div className="flex-1 min-w-0">

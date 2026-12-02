@@ -80,7 +80,17 @@ function restoreGlobals() {
   dom.window.close();
 }
 
-function mockFetch(pending: any[] = PENDING) {
+// Etapa 2, bloque 2: el paso de medios pide los cheques de cartera disponibles
+// y las compañías (destino de los cheques).
+const COMPANIES_LIST = [{ id: 7, name: "Compañía QA" }, { id: 8, name: "Otra Compañía QA" }];
+function availableCheck(id: number, amountCents: number) {
+  return {
+    id, checkNumber: `CH-${id}`, bankName: "Banco QA", drawerName: "Librador QA", dueDate: "2027-07-10", amountCents,
+    origin: { type: "batch", id: 300 + id, status: "confirmado", date: "2027-06-01" }, insuredDisplay: "Otro Asegurado QA",
+  };
+}
+
+function mockFetch(pending: any[] = PENDING, availableChecks: any[] = []) {
   const calls: Array<{ url: string; method: string; body: any }> = [];
   (globalThis as any).fetch = async (input: any, init?: any) => {
     const url = String(input);
@@ -88,6 +98,8 @@ function mockFetch(pending: any[] = PENDING) {
     calls.push({ url, method, body: init?.body ? JSON.parse(init.body) : null });
     const json = (body: any) => ({ ok: true, status: 200, json: async () => body }) as any;
     if (url === "/api/remittances/pending") return json(pending);
+    if (url === "/api/remittances/available-checks") return json(availableChecks);
+    if (url === "/api/companies") return json(COMPANIES_LIST);
     if (url === "/api/remittances" && method === "POST") return json({ ok: true, id: 4242 });
     throw new Error(`Unmocked fetch in test: ${method} ${url}`);
   };
@@ -330,7 +342,50 @@ describe("NuevaRendicionModal — pago de contado agrupado", () => {
       expect(child).toMatchObject({ source: "payment", amount: 2000, debtorStatus: "pagado", paymentMethod: "efectivo" });
 
       expect(post!.body.paymentBreakdown).toEqual({ efectivo: 380000 + 2070198 + 1000 + 2000 });
+      expect(post!.body.deliveredCheckIds).toBeUndefined(); // sin cheques elegidos, no se manda nada de cheques
       expect(ui.savedCount()).toBe(1);
+    } finally {
+      await ui.unmount();
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("medio Cheque: se elige un cheque de cartera de otro cobro, se completa con efectivo y viaja con la compañía de destino", async () => {
+    const fetchMock = mockFetch(PENDING, [availableCheck(11, 60000), availableCheck(12, 500000)]);
+    const ui = await renderModal();
+    try {
+      await ui.click(selectableRow(ui.container, "QA Pago Normal")!); // $1.000, Compañía QA
+      await ui.click(buttonByText(ui.container, "Siguiente")!);
+      // El importe Cheque no se tipea: es la suma de los cheques elegidos.
+      expect(ui.container.querySelector('[data-testid="rendicion-cheque-amount"]')!.textContent).toMatch(/\$\s*0/);
+      await ui.click(ui.container.querySelector('[data-testid="rendicion-cheque-11-check"]') as HTMLElement);
+      expect(ui.container.querySelector('[data-testid="rendicion-cheque-amount"]')!.textContent).toMatch(/\$\s*600/);
+      // Compañía propuesta: la única de las partidas.
+      expect((ui.container.querySelector('[data-testid="rendicion-cheques-company"]') as HTMLSelectElement).value).toBe("7");
+      const efectivoInput = Array.from(ui.container.querySelectorAll("label"))
+        .find((l) => l.textContent?.trim() === "Efectivo")!.nextElementSibling!.querySelector("input") as HTMLInputElement;
+      await ui.setInput(efectivoInput, "400");
+      await ui.click(buttonByText(ui.container, "Confirmar Rendición")!);
+      const post = fetchMock.remittancePost()!;
+      expect(post.body.paymentBreakdown).toEqual({ efectivo: 400, cheque: 600 });
+      expect(post.body.deliveredCheckIds).toEqual([11]);
+      expect(post.body.deliveryCompanyId).toBe(7);
+    } finally {
+      await ui.unmount();
+    }
+  }, TEST_TIMEOUT_MS);
+
+  test("medio Cheque: un cheque mayor que lo que se rinde no se puede partir — avisa y no deja confirmar", async () => {
+    const fetchMock = mockFetch(PENDING, [availableCheck(12, 500000)]);
+    const ui = await renderModal();
+    try {
+      await ui.click(selectableRow(ui.container, "QA Pago Normal")!); // $1.000
+      await ui.click(buttonByText(ui.container, "Siguiente")!);
+      await ui.click(ui.container.querySelector('[data-testid="rendicion-cheque-12-check"]') as HTMLElement); // $5.000
+      expect(ui.container.querySelector('[data-testid="rendicion-cheques-error"]')!.textContent).toContain("superan lo que se rinde a Compañía QA");
+      const confirm = ui.container.querySelector('[data-testid="rendicion-confirm"]') as HTMLButtonElement;
+      expect(confirm.disabled).toBe(true);
+      await ui.click(confirm);
+      expect(fetchMock.remittancePost()).toBeUndefined();
     } finally {
       await ui.unmount();
     }

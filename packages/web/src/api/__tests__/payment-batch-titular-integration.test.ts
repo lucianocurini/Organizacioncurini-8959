@@ -25,6 +25,7 @@ import { calculateApplicableRivadaviaSurcharges, calculateBaseAmountCents, calcu
 import { findPossibleCheckDuplicates, type ExistingCheckForDuplicateCheck } from "../../lib/payments/received-checks";
 import { applyMigration0036AccountHolderFunding } from "../../lib/migrations/apply-0036-account-holder-funding";
 import type { Sql0036Client } from "../../lib/migrations/apply-0036-account-holder-funding";
+import { applyMigration0038ReceivedChecksCustody, type Sql0038Client } from "../../lib/migrations/apply-0038-received-checks-custody";
 import type { BatchItemContext } from "../../lib/payments/batches";
 import type { SplitWithChecksForInsert } from "../payment-batch-shared-inserts";
 
@@ -136,6 +137,7 @@ async function createSchema(c: Client): Promise<void> {
   `);
 
   await applyMigration0036AccountHolderFunding(c as unknown as Sql0036Client);
+  await applyMigration0038ReceivedChecksCustody(c as unknown as Sql0038Client);
 }
 
 beforeAll(async () => {

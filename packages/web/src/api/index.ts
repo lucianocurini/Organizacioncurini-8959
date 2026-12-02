@@ -33,6 +33,7 @@ import {
   insuredAccountMovements,
   paymentAmountAdjustments,
   cashPeriodPayments,
+  checkDeliveries,
 } from "./database/schema";
 import { buildFullBackup, validateFullBackup, EXPECTED_BUSINESS_TABLES } from "./backup/full-backup";
 import { nanoid } from "nanoid";
@@ -80,6 +81,31 @@ import {
   validateCheckStatusTransition, ReceivedCheckValidationError, type NormalizedReceivedCheck,
   isCheckActiveForDuplicateCheck, type ExistingCheckForDuplicateCheck,
 } from "../lib/payments/received-checks";
+import { classifyCheckCustody, sumCustodyGroup, type CheckCustodyGroup } from "../lib/payments/check-custody";
+import {
+  normalizeDeliveredCheckIds, isCheckSelectableForRemittance, validateRemittanceMeansWithChecks,
+  validateChecksWithinDestination, normalizeCompanyName, toCents, RemittanceCheckSelectionError,
+} from "../lib/payments/remittance-checks";
+
+/** Error de una acción sobre la cartera de cheques, con su status HTTP. */
+class CheckPortfolioActionError extends Error {
+  constructor(public status: number, message: string, public code: string) { super(message); }
+}
+
+// Cola en proceso para las escrituras que mueven cheques de cartera (crear o
+// anular una rendición, confirmar una devolución). Dos rendiciones
+// simultáneas con el mismo cheque se ejecutan una detrás de otra: la segunda
+// relee el cheque dentro de su transacción, lo encuentra usado y se rechaza
+// con 409 sin escribir nada. La garantía de fondo sigue en la base (UPDATE
+// condicional + índice único ux_check_deliveries_active_check), por si algún
+// día corre más de una instancia; la cola evita además que dos transacciones
+// de escritura choquen en SQLite local (SQLITE_BUSY al abrir la segunda).
+let checkWriteQueue: Promise<unknown> = Promise.resolve();
+function withCheckWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = checkWriteQueue.then(fn, fn);
+  checkWriteQueue = run.catch(() => undefined);
+  return run;
+}
 import {
   resolveStandalonePaymentInstruments, resolveCashEntryInstrument, resolveBatchChildPaymentInstrument,
   resolveBatchInstruments, buildRemittanceAllocations, validateAllocationOwnership, validateAllocationTotals,
@@ -90,6 +116,7 @@ import {
   applyStandalonePaymentToCartera, applyBatchToCartera, applyStandaloneSurchargeToCartera,
   applyManualCashEntryToCartera, collectDistinctExpectedSources, classifyRemittanceForRendido,
   accumulateRemittanceContribution, emptyMoneyBucket, emptyDirectCompanyBucket, emptyRendidoAccumulator,
+  classifyRemittanceMedioDePago, accumulateMedioDePago, emptyMedioDePagoAccumulator,
   centsToPesos, buildAdeudadosDetalle, assertAdeudadosDetalleMatchesTotal, AdeudadosSumMismatchError,
   isContableMethod, calculateCajaNetaTotalCents, type CarteraInconsistency, type BatchForCartera,
   sumOwnBatchReceivedCentsForPeriod, type PeriodBatchForCobrado,
@@ -9296,6 +9323,243 @@ function requireAdmin(handler: any) {
   });
 }
 
+// ─── CARTERA FÍSICA DE CHEQUES (Etapa 2 — Migración 0038) ──────────────────
+//
+// Tres grupos: En cartera (recibido después de 0038, o histórico ya
+// verificado), A verificar (histórico que figuraba en cartera y nadie
+// confirmó todavía que esté físicamente) y Utilizados (entregado a una
+// compañía en una rendición — check_deliveries — o cobrado/rechazado). Los
+// anulados no se listan. Ver classifyCheckCustody en
+// lib/payments/check-custody.ts. Las rendiciones viejas donde figura un
+// cheque se informan como dato (historicalRemittances) pero NUNCA lo mueven
+// a Utilizados: solo una entrega registrada al confirmar una rendición.
+
+async function loadCheckPortfolioRows(dbOrTx: any, only?: number | number[]) {
+  const extra = only == null ? undefined : Array.isArray(only) ? inArray(receivedChecks.id, only) : eq(receivedChecks.id, only);
+  const batchRows = await loadBatchOriginChecks(dbOrTx, extra);
+  const paymentRows = await loadPaymentOriginChecks(dbOrTx, extra);
+
+  const batchIds = [...new Set(batchRows.map((r: any) => r.batch.id as number))];
+  const childRows = batchIds.length > 0
+    ? await dbOrTx.select({ payment: payments, insured: insureds })
+      .from(payments)
+      .leftJoin(policies, eq(payments.policyId, policies.id))
+      .leftJoin(insureds, eq(policies.insuredId, insureds.id))
+      .where(inArray(payments.batchId, batchIds))
+      .all()
+    : [];
+  const childrenByBatchId = new Map<number, any[]>();
+  for (const row of childRows as any[]) {
+    const arr = childrenByBatchId.get(row.payment.batchId) ?? [];
+    arr.push(row);
+    childrenByBatchId.set(row.payment.batchId, arr);
+  }
+
+  const checkIds = [...batchRows.map((r: any) => r.check.id as number), ...paymentRows.map((r: any) => r.check.id as number)];
+  const allocationRows = checkIds.length > 0
+    ? await dbOrTx.select({
+      receivedCheckId: remittanceAllocations.receivedCheckId, remittanceId: remittances.id,
+      date: remittances.date, status: remittances.status,
+    }).from(remittanceAllocations)
+      .innerJoin(remittances, eq(remittanceAllocations.remittanceId, remittances.id))
+      .where(inArray(remittanceAllocations.receivedCheckId, checkIds))
+      .all()
+    : [];
+  const remittancesByCheckId = new Map<number, Array<{ remittanceId: number; date: string; status: string }>>();
+  for (const a of allocationRows as any[]) {
+    const arr = remittancesByCheckId.get(a.receivedCheckId) ?? [];
+    arr.push({ remittanceId: a.remittanceId, date: a.date, status: a.status });
+    remittancesByCheckId.set(a.receivedCheckId, arr);
+  }
+
+  // Última entrega registrada de cada cheque (la activa, si la hay).
+  const deliveryRows = checkIds.length > 0
+    ? await dbOrTx.select().from(checkDeliveries).where(inArray(checkDeliveries.receivedCheckId, checkIds)).all()
+    : [];
+  const lastDeliveryByCheckId = new Map<number, any>();
+  for (const d of deliveryRows as any[]) {
+    const prev = lastDeliveryByCheckId.get(d.receivedCheckId);
+    if (!prev || d.id > prev.id) lastDeliveryByCheckId.set(d.receivedCheckId, d);
+  }
+
+  const verifierIds = [...new Set([...batchRows, ...paymentRows].map((r: any) => r.check.custodyVerifiedBy).filter((v: any) => v != null))] as number[];
+  const verifierRows = verifierIds.length > 0
+    ? await dbOrTx.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, verifierIds)).all()
+    : [];
+  const verifierName = new Map<number, string>((verifierRows as any[]).map((u) => [u.id, u.name]));
+
+  const toItem = (r: any, origin: { type: "batch" | "payment"; id: number; status: string; date: string | null }, insuredDisplay: string) => {
+    const chk = r.check;
+    const classification = classifyCheckCustody({ status: chk.status, custodyVerification: chk.custodyVerification, originStatus: origin.status });
+    return {
+      group: classification.group,
+      item: {
+        id: chk.id as number,
+        checkNumber: chk.checkNumber as string,
+        bankName: chk.bankName as string,
+        drawerName: chk.drawerName as string | null,
+        dueDate: chk.dueDate as string,
+        amountCents: chk.amountCents as number,
+        status: chk.status as string,
+        receivedAt: chk.receivedAt as Date,
+        deliveredAt: chk.deliveredAt as Date | null,
+        custodyVerification: chk.custodyVerification as string | null,
+        custodyVerifiedAt: chk.custodyVerifiedAt as Date | null,
+        custodyVerifiedByName: chk.custodyVerifiedBy != null ? verifierName.get(chk.custodyVerifiedBy) ?? null : null,
+        origin,
+        insuredDisplay,
+        originCancelled: classification.originCancelled,
+        canConfirmCustody: classification.canConfirmCustody,
+        historicalRemittances: remittancesByCheckId.get(chk.id) ?? [],
+        delivery: (() => {
+          const d = lastDeliveryByCheckId.get(chk.id);
+          if (!d) return null;
+          return {
+            id: d.id as number, status: d.status as string, remittanceId: d.remittanceId as number | null,
+            remittanceNumber: d.remittanceNumber as number, companyName: d.companyName as string, deliveredOn: d.deliveredOn as string,
+            remittanceCancelledAt: d.remittanceCancelledAt as Date | null, returnedAt: d.returnedAt as Date | null,
+          };
+        })(),
+        canConfirmReturn: chk.status === "entregado_compania" && lastDeliveryByCheckId.get(chk.id)?.status === "devolucion_pendiente",
+        selectableForRemittance: isCheckSelectableForRemittance({ status: chk.status, custodyVerification: chk.custodyVerification, originStatus: origin.status }),
+      },
+    };
+  };
+
+  return [
+    ...batchRows.map((r: any) => toItem(
+      r, { type: "batch", id: r.batch.id, status: r.batch.status, date: r.batch.paymentDate ?? null },
+      computeBatchInsuredDisplay((childrenByBatchId.get(r.batch.id) ?? []).map((ch: any) => ({
+        insuredId: ch.insured?.id ?? null, insuredName: ch.insured?.name ?? null,
+        manualPayer: ch.payment.manualPayer, manualPolicyNumber: ch.payment.manualPolicyNumber,
+      }))).insuredDisplay,
+    )),
+    ...paymentRows.map((r: any) => toItem(
+      r, { type: "payment", id: r.payment.id, status: r.payment.status, date: r.payment.paymentDate ?? null },
+      computeBatchInsuredDisplay([{
+        insuredId: r.insured?.id ?? null, insuredName: r.insured?.name ?? null,
+        manualPayer: r.payment.manualPayer, manualPolicyNumber: r.payment.manualPolicyNumber,
+      }]).insuredDisplay,
+    )),
+  ];
+}
+
+type CheckPortfolioItem = Awaited<ReturnType<typeof loadCheckPortfolioRows>>[number]["item"];
+
+// GET /api/cash/check-portfolio — cartera física de cheques en tres grupos.
+app.get("/cash/check-portfolio", requireAdmin(async (c: any) => {
+  const rows = await loadCheckPortfolioRows(db);
+  const groups: Record<CheckCustodyGroup, CheckPortfolioItem[]> = { en_cartera: [], a_verificar: [], utilizado: [] };
+  for (const r of rows) if (r.group) groups[r.group].push(r.item);
+  const byDue = (a: CheckPortfolioItem, b: CheckPortfolioItem) => a.dueDate.localeCompare(b.dueDate) || a.id - b.id;
+  groups.en_cartera.sort(byDue);
+  groups.a_verificar.sort(byDue);
+  // Utilizados: los más recientes primero (fecha de entrega).
+  groups.utilizado.sort((a, b) => (b.delivery?.deliveredOn ?? "").localeCompare(a.delivery?.deliveredOn ?? "") || b.id - a.id);
+  return c.json({
+    enCartera: groups.en_cartera,
+    aVerificar: groups.a_verificar,
+    utilizados: groups.utilizado,
+    totals: {
+      enCartera: sumCustodyGroup(groups.en_cartera),
+      aVerificar: sumCustodyGroup(groups.a_verificar),
+      utilizados: sumCustodyGroup(groups.utilizado),
+    },
+  }, 200);
+}));
+
+// POST /api/cash/check-portfolio/:id/confirm-return — confirma que la
+// compañía devolvió físicamente un cheque cuya rendición se anuló. Recién
+// acá el cheque vuelve a En cartera (transición entregado_compania ->
+// en_cartera, contexto remittance_reversal) y la entrega queda 'devuelto'.
+app.post("/cash/check-portfolio/:id/confirm-return", requireAdmin(async (c: any) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: "Cheque inválido." }, 400);
+  const user = c.get("cajaUser");
+  try {
+    await withCheckWriteLock(() => db.transaction(async (tx) => {
+      const chk = await tx.select().from(receivedChecks).where(eq(receivedChecks.id, id)).get();
+      if (!chk) throw new CheckPortfolioActionError(404, "Cheque no encontrado.", "CHECK_NOT_FOUND");
+      const delivery = await tx.select().from(checkDeliveries)
+        .where(and(eq(checkDeliveries.receivedCheckId, id), eq(checkDeliveries.status, "devolucion_pendiente"))).get();
+      if (!delivery || chk.status !== "entregado_compania") {
+        throw new CheckPortfolioActionError(409, "Este cheque no tiene una devolución pendiente.", "CHECK_NOT_PENDING_RETURN");
+      }
+      validateCheckStatusTransition("entregado_compania", "en_cartera", { reason: "remittance_reversal" });
+      const now = new Date();
+      const d = await tx.update(checkDeliveries).set({ status: "devuelto", returnedAt: now, returnedBy: user.id })
+        .where(and(eq(checkDeliveries.id, delivery.id), eq(checkDeliveries.status, "devolucion_pendiente")))
+        .returning({ id: checkDeliveries.id });
+      const r = await tx.update(receivedChecks).set({ status: "en_cartera", deliveredAt: null, updatedAt: now })
+        .where(and(eq(receivedChecks.id, id), eq(receivedChecks.status, "entregado_compania")))
+        .returning({ id: receivedChecks.id });
+      if (d.length !== 1 || r.length !== 1) {
+        throw new CheckPortfolioActionError(409, "Este cheque no tiene una devolución pendiente.", "CHECK_NOT_PENDING_RETURN");
+      }
+    }));
+  } catch (e: any) {
+    if (e instanceof CheckPortfolioActionError) return c.json({ error: e.message, code: e.code }, e.status as any);
+    throw e;
+  }
+  const [after] = await loadCheckPortfolioRows(db, id);
+  return c.json({ group: after!.group, check: after!.item }, 200);
+}));
+
+// GET /api/remittances/available-checks — cheques que se pueden entregar en
+// una rendición: En cartera (nuevos o históricos ya verificados), de
+// cualquier cobro individual o lote. No se filtra por póliza, cuota ni cobro:
+// el cheque puede rendir otras cuotas.
+app.get("/remittances/available-checks", requireAuth(async (c: any) => {
+  const rows = await loadCheckPortfolioRows(db);
+  const available = rows
+    .filter((r) => r.item.selectableForRemittance)
+    .map((r) => ({
+      id: r.item.id, checkNumber: r.item.checkNumber, bankName: r.item.bankName, drawerName: r.item.drawerName,
+      dueDate: r.item.dueDate, amountCents: r.item.amountCents, origin: r.item.origin, insuredDisplay: r.item.insuredDisplay,
+    }))
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id - b.id);
+  return c.json(available, 200);
+}));
+
+// POST /api/cash/check-portfolio/:id/confirm-custody — confirma que un
+// cheque histórico "A verificar" está físicamente en la oficina. No cambia
+// status ni importes: solo custody_verification/verified_at/verified_by.
+app.post("/cash/check-portfolio/:id/confirm-custody", requireAdmin(async (c: any) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: "Cheque inválido." }, 400);
+  const user = c.get("cajaUser");
+
+  const [row] = await loadCheckPortfolioRows(db, id);
+  if (!row) return c.json({ error: "Cheque no encontrado." }, 404);
+  if (row.item.originCancelled) {
+    return c.json({
+      error: "La operación que originó este cheque está anulada. No se puede confirmar en cartera desde acá: revisalo primero.",
+      code: "CHECK_ORIGIN_CANCELLED",
+    }, 409);
+  }
+  if (!row.item.canConfirmCustody) {
+    return c.json({ error: "Este cheque no está pendiente de verificación.", code: "CHECK_NOT_PENDING_VERIFICATION" }, 409);
+  }
+
+  const now = new Date();
+  // Condicional: si otro usuario lo confirmó, o el cheque dejó de estar en
+  // cartera (p. ej. se anuló su cobro) entre la lectura y acá, no se toca.
+  const updated = await db.update(receivedChecks)
+    .set({ custodyVerification: "verificado", custodyVerifiedAt: now, custodyVerifiedBy: user.id, updatedAt: now })
+    .where(and(
+      eq(receivedChecks.id, id),
+      eq(receivedChecks.custodyVerification, "pendiente"),
+      eq(receivedChecks.status, "en_cartera"),
+    ))
+    .returning({ id: receivedChecks.id });
+  if (updated.length !== 1) {
+    return c.json({ error: "Este cheque no está pendiente de verificación.", code: "CHECK_NOT_PENDING_VERIFICATION" }, 409);
+  }
+
+  const [after] = await loadCheckPortfolioRows(db, id);
+  return c.json({ group: after!.group, check: after!.item }, 200);
+}));
+
 // GET /api/cash/entries — listar cobros manuales
 app.get("/cash/entries", requireAdmin(async (c: any) => {
   const entries = await db.select().from(cashEntries).orderBy(desc(cashEntries.createdAt)).all();
@@ -9968,6 +10232,18 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
   const rendidoAcc = emptyRendidoAccumulator();
   const remittanceContributionById = new Map<number, { ownCents: number; directCents: number }>();
 
+  // Rendido por medio de pago (dinero propio): cheques de cartera entregados
+  // por rendición, para verificar lo declarado en cheque en el desglose.
+  const medioDePagoAcc = emptyMedioDePagoAccumulator();
+  const deliveredChequeCentsByRemittanceId = new Map<number, number>();
+  if (confirmedRemittanceIds.length) {
+    const deliveryRows = await db.select({ remittanceId: checkDeliveries.remittanceId, amountCents: checkDeliveries.amountCents })
+      .from(checkDeliveries).where(inArray(checkDeliveries.remittanceId, confirmedRemittanceIds)).all();
+    for (const d of deliveryRows as any[]) {
+      deliveredChequeCentsByRemittanceId.set(d.remittanceId, (deliveredChequeCentsByRemittanceId.get(d.remittanceId) ?? 0) + d.amountCents);
+    }
+  }
+
   for (const r of confirmedRemittances) {
     const allocationsRaw = (allocationsByRemittanceId.get(r.id) ?? []) as any[];
     const allocationsForClassify = allocationsRaw.map((a) => ({
@@ -9992,6 +10268,10 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
       legacyPaymentBreakdownRaw: r.paymentBreakdown || "{}",
     });
     accumulateRemittanceContribution(contribution, rendidoAcc);
+    accumulateMedioDePago(classifyRemittanceMedioDePago({
+      contribution, paymentBreakdownRaw: r.paymentBreakdown || "{}",
+      deliveredChequeCents: deliveredChequeCentsByRemittanceId.get(r.id) ?? 0,
+    }), medioDePagoAcc);
     remittanceContributionById.set(r.id, {
       ownCents: contribution.contributionOwnCents, directCents: contribution.contributionDirectCompaniaCents,
     });
@@ -10004,6 +10284,21 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
     pronto_pago: centsToPesos(rendidoAcc.cartera.recargosProntoPagoCents),
     otros: centsToPesos(rendidoAcc.otrosLegacyCents),
     total: centsToPesos(rendidoAcc.cartera.totalCents + rendidoAcc.otrosLegacyCents),
+  };
+  // Mismo dinero propio que rendidoPorMetodo.total, repartido según cómo se le
+  // pagó a la compañía (ver classifyRemittanceMedioDePago). El recargo Pronto
+  // Pago ya está dentro de estos importes: deLosCualesRecargo es informativo.
+  const rendidoPorMedioDePago = {
+    efectivo: centsToPesos(medioDePagoAcc.byMedioCents.efectivo),
+    transferencia: centsToPesos(medioDePagoAcc.byMedioCents.transferencia),
+    cheque: centsToPesos(medioDePagoAcc.byMedioCents.cheque),
+    sinMedioVerificable: {
+      importe: centsToPesos(medioDePagoAcc.sinMedioVerificableCents),
+      rendiciones: medioDePagoAcc.sinMedioVerificableCount,
+      porMotivo: medioDePagoAcc.sinMedioVerificableByReason,
+    },
+    deLosCualesRecargo: centsToPesos(medioDePagoAcc.recargoCents),
+    total: centsToPesos(medioDePagoAcc.totalCents),
   };
   const rendidoDirectoCompania = {
     transferencia_compania: centsToPesos(rendidoAcc.directoCompania.transferenciaCompaniaCents),
@@ -10360,6 +10655,7 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
       total: cajaNeta,
     },
     rendidoPorMetodo,
+    rendidoPorMedioDePago,
     rendidoDirectoCompania,
     allocationsModel,
     carteraInconsistencias,
@@ -10533,6 +10829,21 @@ app.get("/cash/stats", requireAdmin(async (c: any) => {
 // GET /api/remittances — listar rendiciones con totales
 app.get("/remittances", requireAuth(async (c: any) => {
   const all = await db.select().from(remittances).orderBy(desc(remittances.date)).all();
+  // Cheques de cartera entregados en cada rendición (Etapa 2, bloque 2).
+  const deliveredRows = all.length > 0
+    ? await db.select({ delivery: checkDeliveries, check: receivedChecks }).from(checkDeliveries)
+      .innerJoin(receivedChecks, eq(checkDeliveries.receivedCheckId, receivedChecks.id))
+      .where(inArray(checkDeliveries.remittanceId, all.map((r: any) => r.id))).all()
+    : [];
+  const deliveredByRemittanceId = new Map<number, any[]>();
+  for (const row of deliveredRows as any[]) {
+    const arr = deliveredByRemittanceId.get(row.delivery.remittanceId) ?? [];
+    arr.push({
+      checkId: row.check.id, bankName: row.check.bankName, checkNumber: row.check.checkNumber,
+      amountCents: row.delivery.amountCents, companyName: row.delivery.companyName, deliveredOn: row.delivery.deliveredOn,
+    });
+    deliveredByRemittanceId.set(row.delivery.remittanceId, arr);
+  }
   // Para cada rendición traer cantidad de items
   const result = await Promise.all(all.map(async (r: any) => {
     const items = await db.select().from(remittanceItems)
@@ -10544,6 +10855,7 @@ app.get("/remittances", requireAuth(async (c: any) => {
       itemCount: items.length,
       adeudadoCount: adeudados.length,
       adeudadoTotal: adeudados.reduce((s: number, i: any) => s + i.amount, 0),
+      deliveredChecks: deliveredByRemittanceId.get(r.id) ?? [],
     };
   }));
   return c.json(result);
@@ -10696,13 +11008,37 @@ app.post("/remittances", requireAuth(async (c: any) => {
     }
 
     const finalTotalAmount = totalBase + surchargeExtra;
+
+    // Etapa 2, bloque 2 — medio Cheque = cheques físicos elegidos de la
+    // cartera (deliveredCheckIds), cada uno por su importe completo, entregados
+    // a la compañía deliveryCompanyId. La forma se valida acá; importes,
+    // disponibilidad y destino, dentro de la transacción.
+    let deliveredCheckIds: number[];
+    try {
+      deliveredCheckIds = normalizeDeliveredCheckIds(body.deliveredCheckIds);
+    } catch (e: any) {
+      if (e instanceof RemittanceCheckSelectionError) return c.json({ error: e.message, code: "REMITTANCE_CHECKS_INVALID" }, 400);
+      throw e;
+    }
+    const chequeCents = toCents(breakdown.cheque);
+    const breakdownTotalCents = Object.values(breakdown).reduce((s: number, v: any) => s + toCents(v), 0);
+    const totalCents = toCents(finalTotalAmount);
+    if (deliveredCheckIds.length === 0) {
+      const meansError = validateRemittanceMeansWithChecks({ chequeCents, breakdownTotalCents, totalCents, selectedCheckAmountsCents: [] });
+      if (meansError) return c.json({ error: meansError, code: "REMITTANCE_CHECKS_REQUIRED" }, 400);
+    }
+    const deliveryCompanyId = deliveredCheckIds.length > 0 ? Number(body.deliveryCompanyId) : null;
+    if (deliveryCompanyId != null && (!Number.isInteger(deliveryCompanyId) || deliveryCompanyId <= 0)) {
+      return c.json({ error: "Elegí la compañía que recibe los cheques.", code: "REMITTANCE_CHECKS_COMPANY_REQUIRED" }, 400);
+    }
+
     if (Math.abs(totalPaid - finalTotalAmount) > 1) {
       return c.json({
         error: `El desglose declarado ($${Math.round(totalPaid)}) no coincide con el total a rendir ($${Math.round(finalTotalAmount)}).`,
       }, 400);
     }
 
-    const remId = await db.transaction(async (tx) => {
+    const remId = await withCheckWriteLock(() => db.transaction(async (tx) => {
       // ── 1. Reconsultar orígenes reales dentro de la transacción — rechazar
       // rendered=1, status distinto de confirmado, o cuota no_exigible ──
       const paymentSourceItems = items.filter((i: any) => i.source === "payment");
@@ -10894,6 +11230,72 @@ app.post("/remittances", requireAuth(async (c: any) => {
       }
       const allCashEntryRowsById = new Map<number, any>([...cashEntryRows, ...surchargeRowsTx].map((e: any) => [e.id, e]));
 
+      // ── 1b. Cheques de cartera elegidos (Etapa 2, bloque 2) ──
+      // Se releen dentro de la transacción: solo cheques En cartera (no A
+      // verificar, no usados, origen vigente). Su suma completa debe ser el
+      // medio Cheque, la suma de los medios debe ser el total, y no pueden
+      // superar lo que se rinde a la compañía de destino.
+      let deliveryPlan: { company: { id: number; name: string }; checks: Array<{ id: number; amountCents: number }> } | null = null;
+      if (deliveredCheckIds.length > 0) {
+        const company = await tx.select({ id: companies.id, name: companies.name }).from(companies)
+          .where(eq(companies.id, deliveryCompanyId!)).get();
+        if (!company) throw new RemittanceCheckSelectionError("La compañía elegida para los cheques no existe.");
+        const checkRows = await loadCheckPortfolioRows(tx, deliveredCheckIds);
+        const byId = new Map(checkRows.map((r) => [r.item.id, r.item]));
+        const selected = deliveredCheckIds.map((cid) => {
+          const it = byId.get(cid);
+          if (!it) throw new RemittanceAllocationValidationError(`El cheque ${cid} no existe.`);
+          if (!it.selectableForRemittance) {
+            const why = it.status !== "en_cartera" ? "ya fue utilizado o anulado"
+              : it.originCancelled ? "su cobro está anulado"
+              : it.custodyVerification === "pendiente" ? "falta verificar que esté físicamente en la oficina"
+              : "no está en cartera";
+            throw new RemittanceAllocationValidationError(`El cheque ${it.bankName} N° ${it.checkNumber} no está disponible: ${why}.`);
+          }
+          return { id: it.id, amountCents: it.amountCents };
+        });
+        const meansError = validateRemittanceMeansWithChecks({
+          chequeCents, breakdownTotalCents, totalCents, selectedCheckAmountsCents: selected.map((s) => s.amountCents),
+        });
+        if (meansError) throw new RemittanceCheckSelectionError(meansError);
+
+        // Importe que se rinde a la compañía de destino, con la compañía real
+        // de cada partida (no la que manda el body, salvo deudas manuales,
+        // que no tienen otra fuente).
+        const policyIds = new Set<number>();
+        for (const p of paymentsById.values() as any) if (p.policyId != null) policyIds.add(p.policyId);
+        for (const r of cashPeriodBatchRowsById.values() as any) policyIds.add(r.cashPeriodPayment.policyId);
+        for (const inst of installmentRows as any[]) policyIds.add(inst.policyId);
+        const companyNameByPolicyId = new Map<number, string>();
+        if (policyIds.size > 0) {
+          const rows = await tx.select({ policyId: policies.id, name: companies.name }).from(policies)
+            .leftJoin(companies, eq(policies.companyId, companies.id))
+            .where(inArray(policies.id, [...policyIds])).all();
+          for (const r of rows as any[]) if (r.name) companyNameByPolicyId.set(r.policyId, r.name);
+        }
+        const paymentCompanyName = (p: any) => (p?.policyId != null ? companyNameByPolicyId.get(p.policyId) : null) ?? p?.manualCompany ?? null;
+        const itemCompanyName = (item: any): string | null => {
+          if (item.source === "payment") return paymentCompanyName(paymentsById.get(item.sourceId));
+          if (item.source === "payment_batch") return companyNameByPolicyId.get(cashPeriodBatchRowsById.get(item.sourceId)?.cashPeriodPayment.policyId) ?? null;
+          if (item.source === "installment") {
+            const inst = (installmentRows as any[]).find((r) => r.id === item.sourceId);
+            return inst ? companyNameByPolicyId.get(inst.policyId) ?? null : null;
+          }
+          if (item.source === "cash_entry") return allCashEntryRowsById.get(item.sourceId)?.companyName ?? null;
+          return item.companyName ?? null; // manual_debt
+        };
+        const target = normalizeCompanyName(company.name);
+        let destinationCents = 0;
+        for (const item of items) if (normalizeCompanyName(itemCompanyName(item)) === target) destinationCents += toCents(item.amount);
+        for (const s of surchargeRowsTx as any[]) {
+          const owner = s.paymentId != null ? paymentCompanyName(paymentsById.get(s.paymentId)) : s.companyName;
+          if (normalizeCompanyName(owner) === target) destinationCents += toCents(s.amount);
+        }
+        const destError = validateChecksWithinDestination(selected.reduce((sum, s) => sum + s.amountCents, 0), destinationCents, company.name);
+        if (destError) throw new RemittanceCheckSelectionError(destError);
+        deliveryPlan = { company, checks: selected };
+      }
+
       // ── 2. Hijos de batch — rendición por cuota, NO por lote ──
       // Cobrar por lote (payment_batches) agrupa cuotas solo para cobrarlas
       // más rápido; NO define cómo se rinden después. Cada payment hijo se
@@ -10918,6 +11320,36 @@ app.post("/remittances", requireAuth(async (c: any) => {
         createdBy: user?.id || null,
         createdAt: new Date(),
       }).returning();
+
+      // ── 3b. Entregar los cheques elegidos (misma transacción) ──
+      // UPDATE condicional: solo pasa si el cheque SIGUE en cartera y sin
+      // verificación pendiente. Si otra rendición lo tomó entre la lectura y
+      // acá, no se actualiza ninguna fila y se aborta toda la rendición. El
+      // índice único ux_check_deliveries_active_check es la segunda barrera.
+      if (deliveryPlan) {
+        const now = new Date();
+        for (const chk of deliveryPlan.checks) {
+          const upd = await tx.update(receivedChecks)
+            .set({ status: "entregado_compania", deliveredAt: now, updatedAt: now })
+            .where(and(
+              eq(receivedChecks.id, chk.id),
+              eq(receivedChecks.status, "en_cartera"),
+              or(isNull(receivedChecks.custodyVerification), eq(receivedChecks.custodyVerification, "verificado")),
+            ))
+            .returning({ id: receivedChecks.id });
+          if (upd.length !== 1) {
+            throw new RemittanceAllocationValidationError(
+              `El cheque ${chk.id} ya no está disponible: lo usó otra rendición. No se guardó nada; revisá la cartera y volvé a intentar.`
+            );
+          }
+          await tx.insert(checkDeliveries).values({
+            receivedCheckId: chk.id, remittanceId: rem!.id, remittanceNumber: rem!.id,
+            companyId: deliveryPlan.company.id, companyName: deliveryPlan.company.name,
+            deliveredOn: body.date, amountCents: chk.amountCents, status: "entregado",
+            createdBy: user?.id || null, createdAt: now,
+          });
+        }
+      }
 
       // ── 4. Crear remittance_items (los del body + recargos pronto_pago auto-incluidos) ──
       const effectiveItems = [
@@ -11158,12 +11590,25 @@ app.post("/remittances", requireAuth(async (c: any) => {
       }
 
       return rem!.id;
-    });
+    }));
 
     return c.json({ ok: true, id: remId });
   } catch (e: any) {
     if (e instanceof RemittanceAllocationValidationError) {
       return c.json({ error: e.message }, 409);
+    }
+    if (e instanceof RemittanceCheckSelectionError) {
+      return c.json({ error: e.message, code: "REMITTANCE_CHECKS_INVALID" }, 400);
+    }
+    // Dos rendiciones con el mismo cheque al mismo tiempo: la segunda choca
+    // con el índice único de entregas o con el lock de escritura de la otra.
+    // La transacción se revirtió entera: no quedó nada escrito.
+    const msg = String(e?.message ?? "") + " " + String(e?.cause?.message ?? "") + " " + String(e?.code ?? "");
+    if (/ux_check_deliveries_active_check|check_deliveries\.received_check_id|SQLITE_BUSY|database is locked/i.test(msg)) {
+      return c.json({
+        error: "Otro usuario estaba guardando una rendición con el mismo cheque. No se guardó nada; revisá la cartera y volvé a intentar.",
+        code: "REMITTANCE_CHECK_CONFLICT",
+      }, 409);
     }
     console.error("[POST /remittances]", e?.message, e);
     return c.json({ error: "No se pudo guardar la rendición" }, 500);
@@ -11174,8 +11619,9 @@ app.post("/remittances", requireAuth(async (c: any) => {
 // revierte allocations) — transaccional completo (antes no lo era).
 app.delete("/remittances/:id", requireAdmin(async (c: any) => {
   const id = Number(c.req.param("id"));
+  let checksPendingReturn = 0;
   try {
-    await db.transaction(async (tx) => {
+    await withCheckWriteLock(() => db.transaction(async (tx) => {
       const rem = await tx.select().from(remittances).where(eq(remittances.id, id)).get();
       if (!rem) throw new RemittanceAllocationValidationError(`La rendición ${id} no existe.`);
 
@@ -11214,10 +11660,20 @@ app.delete("/remittances/:id", requireAdmin(async (c: any) => {
       if (allocations.length > 0) {
         await tx.delete(remittanceAllocations).where(eq(remittanceAllocations.remittanceId, id));
       }
+      // Etapa 2, bloque 2: los cheques de cartera entregados en esta
+      // rendición NO vuelven solos a cartera — siguen fuera (status
+      // entregado_compania) con la entrega en 'devolucion_pendiente' hasta que
+      // se confirme su devolución física (POST /cash/check-portfolio/:id/
+      // confirm-return). La entrega conserva compañía, número y fecha.
+      const pendingReturn = await tx.update(checkDeliveries)
+        .set({ status: "devolucion_pendiente", remittanceId: null, remittanceCancelledAt: new Date() })
+        .where(and(eq(checkDeliveries.remittanceId, id), eq(checkDeliveries.status, "entregado")))
+        .returning({ id: checkDeliveries.id });
+      checksPendingReturn = pendingReturn.length;
       await tx.delete(remittanceItems).where(eq(remittanceItems.remittanceId, id));
       await tx.delete(remittances).where(eq(remittances.id, id));
-    });
-    return c.json({ ok: true });
+    }));
+    return c.json({ ok: true, checksPendingReturn });
   } catch (e: any) {
     if (e instanceof RemittanceAllocationValidationError) {
       return c.json({ error: e.message }, 404);
