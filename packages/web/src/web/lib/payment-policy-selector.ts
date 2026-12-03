@@ -14,6 +14,8 @@ export interface CollectablePolicyOption {
   policy: {
     id: number; policyNumber: string; status: string; type: string;
     insuredId: number | null; companyId: number | null; parentPolicyId: number | null;
+    /** Póliza que esta renueva (cadena de renovación); opcional por compatibilidad. */
+    renewedFromId?: number | null;
     startDate: string | null; endDate: string | null;
   };
   insured: { id: number; name: string } | null;
@@ -85,9 +87,22 @@ export interface PolicySelectorEntry {
   badges: string[];
 }
 
+/** "YYYY-MM-DD" → "DD/MM/YYYY" (sin conversión de zona: es un día calendario). */
+export function formatCalendarDateAr(iso: string | null | undefined): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "—";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+/** Identificación de la próxima póliza (todavía sin iniciar) por su fecha de inicio. */
+export function upcomingPolicyLabel(startDate: string | null | undefined): string {
+  return `Próxima — inicia ${formatCalendarDateAr(startDate)}`;
+}
+
 function badgesOf(o: CollectablePolicyOption): string[] {
   const b: string[] = [];
   if (!o.collectable) b.push(OUT_OF_POSITION_LABEL);
+  else if (o.via === "proxima_inmediata") b.push(upcomingPolicyLabel(o.policy.startDate));
   else if (o.via) b.push(POLICY_SELECTOR_VIA_LABELS[o.via]);
   if (o.collectable && !o.hasCollectableInstallments) b.push(NO_PENDING_INSTALLMENTS_LABEL);
   return b;
@@ -140,6 +155,53 @@ export function groupPolicySelectorOptions(options: ReadonlyArray<CollectablePol
     out.push({ option: o, kind: "accessory_to_review", accessoryLabel: ACCESSORY_LINK_TO_REVIEW_LABEL, badges: badgesOf(o) });
   }
   return out;
+}
+
+// ─── "Imputar pago": cuotas de la póliza elegida + su próxima inmediata ────
+
+export interface InstallmentSourcePolicy {
+  policyId: number;
+  policyNumber: string;
+  startDate: string | null;
+  /** true = próxima inmediata (todavía no inició su vigencia en la fecha de pago). */
+  upcoming: boolean;
+}
+
+/**
+ * Pólizas cuyas cuotas se ofrecen en el selector de cuota de "Imputar pago":
+ * la elegida y, si ya está cargada y en posición cobrable, su próxima
+ * inmediata (via "proxima_inmediata" y renewedFromId = elegida). Simétrico:
+ * si la elegida ES esa próxima, también se incluye la póliza que renueva —
+ * así elegir una cuota de cualquiera de las dos (lo que cambia la póliza del
+ * pago) no cambia la lista. Solo se usan opciones cobrables de la respuesta
+ * del selector (misma regla de posición que revalida el backend); no se
+ * inventa ninguna cobrabilidad acá. Orden: la anterior primero.
+ */
+export function resolveInstallmentSourcePolicies(
+  selectedPolicyId: string,
+  options: ReadonlyArray<CollectablePolicyOption>
+): InstallmentSourcePolicy[] {
+  const selected = options.find((o) => String(o.policy.id) === selectedPolicyId);
+  if (!selected) return selectedPolicyId ? [{ policyId: Number(selectedPolicyId), policyNumber: "", startDate: null, upcoming: false }] : [];
+  const toSource = (o: CollectablePolicyOption): InstallmentSourcePolicy => ({
+    policyId: o.policy.id, policyNumber: o.policy.policyNumber, startDate: o.policy.startDate,
+    upcoming: o.collectable && o.via === "proxima_inmediata",
+  });
+  const isUpcomingOf = (o: CollectablePolicyOption, anchorId: number) =>
+    o.collectable && o.via === "proxima_inmediata" && o.policy.renewedFromId === anchorId;
+
+  if (selected.collectable && selected.via === "proxima_inmediata" && selected.policy.renewedFromId != null) {
+    const anchor = options.find((o) => o.collectable && o.policy.id === selected.policy.renewedFromId);
+    return anchor ? [toSource(anchor), toSource(selected)] : [toSource(selected)];
+  }
+  const upcoming = selected.collectable ? options.filter((o) => isUpcomingOf(o, selected.policy.id)) : [];
+  // La regla exige una ÚNICA sucesora no cancelada; si la respuesta trajera más, no se adivina.
+  return upcoming.length === 1 ? [toSource(selected), toSource(upcoming[0]!)] : [toSource(selected)];
+}
+
+/** Clave estable del conjunto de pólizas (para no repedir cuotas al cambiar entre ellas). */
+export function installmentSourcesKey(sources: ReadonlyArray<InstallmentSourcePolicy>): string {
+  return sources.map((s) => s.policyId).sort((a, b) => a - b).join(",");
 }
 
 /** La póliza elegida sigue disponible en la lista cargada (en posición cobrable). */
