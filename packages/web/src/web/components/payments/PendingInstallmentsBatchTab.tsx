@@ -31,7 +31,7 @@ import {
   syncChequeSplitAmounts, isRoundingAdjustmentEligible, buildRoundingAdjustmentPayload,
   validateBatchDifferenceResolutionWithRounding,
   type CashPeriodCandidateForCart, addCashPeriodToCart, getCashPeriodRowState, cartCashPeriodItem,
-  buildBatchReceiptRows,
+  buildBatchReceiptRows, upcomingPolicyStartDateOf,
 } from "@/lib/payment-batch-form";
 import { buildCashPeriodSearchQuery, cashPeriodCandidateLabel } from "@/lib/cash-period-payment-form";
 import {
@@ -48,6 +48,7 @@ import {
   type CollectablePolicyOption, type PolicySelectorState, type CartPolicyCheckState,
   buildCollectablePoliciesQuery, parseCollectablePoliciesResponse, parseCollectablePolicyIds, policySelectorKey,
   isPolicySelectorReady, groupPolicySelectorOptions, resolveCartPolicyCollectability, POLICY_SELECTOR_ERROR_MESSAGE,
+  upcomingPolicyLabel,
 } from "@/lib/payment-policy-selector";
 
 const METHOD_LABELS: Record<string, string> = {
@@ -92,9 +93,14 @@ function cartItemAccessoryHint(item: BatchCartItem): string | null {
   return null;
 }
 
+/** " · Próxima — inicia DD/MM/AAAA" si la cuota es de la próxima póliza (todavía sin iniciar). */
+function upcomingHint(item: BatchCartItem): string {
+  return item.kind === "installment" && item.upcomingPolicyStartDate ? ` · ${upcomingPolicyLabel(item.upcomingPolicyStartDate)}` : "";
+}
+
 function cartItemSubtitle(item: BatchCartItem): string {
   const hint = cartItemAccessoryHint(item) ?? "";
-  if (item.kind === "installment") return `${item.companyName} · vence ${fmtDate(item.dueDate)}${hint}`;
+  if (item.kind === "installment") return `${item.companyName} · vence ${fmtDate(item.dueDate)}${hint}${upcomingHint(item)}`;
   if (item.kind === "cash_period") {
     return `${item.companyName} · cancela ${item.installmentCount} cuota${item.installmentCount === 1 ? "" : "s"} ` +
       `(nominal ${formatCurrency(item.nominalAmount)}, descuento ${formatCurrency(item.nominalAmount - item.amount)})`;
@@ -362,6 +368,11 @@ export function PendingInstallmentsBatchTab() {
                           {item.parentPolicyNumber && (
                             <span className="block text-[10px] text-white/40 font-sans normal-case">
                               Accesoria de póliza {item.parentPolicyNumber}
+                            </span>
+                          )}
+                          {upcomingPolicyStartDateOf(item) && (
+                            <span className="block text-[10px] text-amber-300 font-sans normal-case" data-testid={`upcoming-policy-${item.installmentId}`}>
+                              {upcomingPolicyLabel(upcomingPolicyStartDateOf(item))}
                             </span>
                           )}
                         </td>
@@ -1224,7 +1235,7 @@ export function BatchPaymentModal({
                         <span className="mr-1.5 text-[10px] px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-400">no disponible</span>
                       )}
                       {item.kind === "installment"
-                        ? `Cuota #${item.installmentNumber} — ${item.policyNumber} — vence ${fmtDate(item.dueDate)}`
+                        ? `Cuota #${item.installmentNumber} — ${item.policyNumber} — vence ${fmtDate(item.dueDate)}${upcomingHint(item)}`
                         : item.kind === "cash_period"
                           ? `${cartItemLabel(item)} — ${cartItemSubtitle(item)}`
                         : item.kind === "policy_manual_payment"

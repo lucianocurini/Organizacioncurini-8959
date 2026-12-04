@@ -5,7 +5,44 @@ import {
   policySelectorKey, isPolicySelectorReady, groupPolicySelectorOptions,
   isSelectedPolicyStillSelectable, detachUnavailablePolicy, resolveCartPolicyCollectability,
   NO_PENDING_INSTALLMENTS_LABEL, ACCESSORY_LINK_TO_REVIEW_LABEL, OUT_OF_POSITION_LABEL,
+  resolveInstallmentSourcePolicies, installmentSourcesKey, upcomingPolicyLabel, formatCalendarDateAr,
 } from "../payment-policy-selector";
+
+describe("próxima póliza en 'Imputar pago' (cuotas de la elegida + su próxima inmediata)", () => {
+  const withChain = (o: CollectablePolicyOption, renewedFromId: number | null, startDate: string): CollectablePolicyOption =>
+    ({ ...o, policy: { ...o.policy, renewedFromId, startDate } });
+  const V = withChain(opt(1), null, "2026-06-15");
+  const N = withChain(opt(2, { via: "proxima_inmediata" }), 1, "2026-12-15");
+  const OTRA = withChain(opt(3), null, "2026-01-01");
+
+  test("etiqueta con fecha de inicio (DD/MM/AAAA)", () => {
+    expect(upcomingPolicyLabel("2026-12-15")).toBe("Próxima — inicia 15/12/2026");
+    expect(formatCalendarDateAr(null)).toBe("—");
+    expect(groupPolicySelectorOptions([V, N]).find((e) => e.option.policy.id === 2)!.badges).toEqual(["Próxima — inicia 15/12/2026"]);
+  });
+
+  test("elegida la vigente → vigente + próxima; elegida la próxima → mismo conjunto (simétrico)", () => {
+    const fromV = resolveInstallmentSourcePolicies("1", [V, N, OTRA]);
+    expect(fromV.map((s) => [s.policyId, s.upcoming, s.startDate])).toEqual([[1, false, "2026-06-15"], [2, true, "2026-12-15"]]);
+    const fromN = resolveInstallmentSourcePolicies("2", [V, N, OTRA]);
+    expect(installmentSourcesKey(fromN)).toBe(installmentSourcesKey(fromV));
+  });
+
+  test("sin próxima cargada, o próxima fuera de posición, o más de una candidata: solo la elegida", () => {
+    expect(resolveInstallmentSourcePolicies("3", [V, N, OTRA]).map((s) => s.policyId)).toEqual([3]);
+    expect(resolveInstallmentSourcePolicies("1", [V]).map((s) => s.policyId)).toEqual([1]);
+    const nFuera = { ...N, collectable: false, via: null };
+    expect(resolveInstallmentSourcePolicies("1", [V, nFuera]).map((s) => s.policyId)).toEqual([1]);
+    const N2 = withChain(opt(4, { via: "proxima_inmediata" }), 1, "2026-12-15");
+    expect(resolveInstallmentSourcePolicies("1", [V, N, N2]).map((s) => s.policyId)).toEqual([1]);
+  });
+
+  test("una 'próxima' que renueva a otra póliza (no a la elegida) no se mezcla; sin selección no hay fuentes", () => {
+    const ajena = withChain(opt(5, { via: "proxima_inmediata" }), 3, "2026-12-20");
+    expect(resolveInstallmentSourcePolicies("1", [V, ajena]).map((s) => s.policyId)).toEqual([1]);
+    expect(resolveInstallmentSourcePolicies("", [V, N])).toEqual([]);
+  });
+});
 
 function opt(id: number, o: Partial<CollectablePolicyOption> & { parentPolicyId?: number | null; number?: string; insuredName?: string } = {}): CollectablePolicyOption {
   return {

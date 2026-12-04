@@ -407,6 +407,9 @@ app.get("/policies/collectable-for-payment", requireAuth(async (c: any) => {
       policy: {
         id: p.id, policyNumber: p.policyNumber, status: p.status, type: p.type,
         insuredId: p.insuredId, companyId: p.companyId, parentPolicyId: p.parentPolicyId ?? null,
+        // renewedFromId: para mostrar, junto a la póliza elegida en "Imputar
+        // pago", las cuotas de su próxima inmediata (misma cadena).
+        renewedFromId: p.renewedFromId ?? null,
         startDate: p.startDate, endDate: p.endDate,
       },
       insured: r.insured ? { id: r.insured.id, name: r.insured.name } : null,
@@ -3198,6 +3201,9 @@ app.get("/installments/pending-for-payment", requireAuth(async (c: any) => {
     policyNumber: policies.policyNumber,
     policyType: policies.type,
     parentPolicyId: policies.parentPolicyId,
+    // Solo para identificar en pantalla la próxima póliza (todavía sin
+    // iniciar) por su fecha de inicio — la cobrabilidad la decide la regla.
+    policyStartDate: policies.startDate,
     insuredId: policies.insuredId,
     insuredName: insureds.name,
     companyId: companies.id,

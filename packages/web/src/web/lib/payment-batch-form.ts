@@ -77,6 +77,19 @@ export interface PendingInstallmentForPayment {
   amount: number;
   status: string;
   rebillingId: number | null;
+  /** Inicio de vigencia de la póliza de la cuota (para identificar la próxima). */
+  policyStartDate?: string | null;
+  /** Posición de la póliza según la regla única ("proxima_inmediata" = todavía no inició). */
+  collectabilityVia?: string;
+}
+
+/**
+ * Inicio de la póliza si la cuota es de la PRÓXIMA póliza (todavía sin
+ * iniciar en la fecha consultada); null en cualquier otro caso. Solo para
+ * mostrar: la cobrabilidad la decide y revalida el backend.
+ */
+export function upcomingPolicyStartDateOf(item: Pick<PendingInstallmentForPayment, "collectabilityVia" | "policyStartDate">): string | null {
+  return item.collectabilityVia === "proxima_inmediata" ? (item.policyStartDate ?? null) : null;
 }
 
 // ─── 2. Carrito heterogéneo (cuota existente / cobro manual con póliza / imputación libre) ──
@@ -101,6 +114,8 @@ export interface InstallmentCartItem {
   status: string;
   /** Período de la cuota (null = emisión/renovación) — para no mezclarla con el contado de su período. */
   rebillingId?: number | null;
+  /** Inicio de la próxima póliza si la cuota es de ella (solo para mostrar); null/ausente si no. */
+  upcomingPolicyStartDate?: string | null;
 }
 
 /**
@@ -321,6 +336,7 @@ export function addInstallmentToCart(cart: BatchCartItem[], item: PendingInstall
     amount: item.amount,
     status: item.status,
     rebillingId: item.rebillingId ?? null,
+    ...(upcomingPolicyStartDateOf(item) ? { upcomingPolicyStartDate: upcomingPolicyStartDateOf(item) } : {}),
   };
   return { cart: [...cart, next], error: null };
 }

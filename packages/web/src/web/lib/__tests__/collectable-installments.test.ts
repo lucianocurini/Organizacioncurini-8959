@@ -28,8 +28,8 @@ describe("collectable-installments (frontend de la regla única)", () => {
       { installmentId: 1, installmentNumber: 1, dueDate: "2026-10-01", amount: 10, status: "vencida", policyId: 1 },
     ];
     expect(toInstallmentOptions(rows)).toEqual([
-      { id: 1, number: 1, dueDate: "2026-10-01", amount: 10, status: "vencida", rendered: 0 },
-      { id: 2, number: 2, dueDate: "2026-11-01", amount: 10, status: "pendiente", rendered: 0 },
+      { id: 1, number: 1, dueDate: "2026-10-01", amount: 10, status: "vencida", rendered: 0, policyId: 1 },
+      { id: 2, number: 2, dueDate: "2026-11-01", amount: 10, status: "pendiente", rendered: 0, policyId: 1 },
     ]);
   });
 

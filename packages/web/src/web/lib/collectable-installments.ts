@@ -22,6 +22,8 @@ export interface InstallmentOption {
   amount: number;
   status: string;
   rendered: 0;
+  /** Póliza de la cuota: en "Imputar pago" la lista puede mezclar la elegida y su próxima inmediata. */
+  policyId: number;
 }
 
 export function buildPendingForPaymentQuery(params: { paymentDate: string; policyId?: string | number | null }): string {
@@ -33,7 +35,7 @@ export function buildPendingForPaymentQuery(params: { paymentDate: string; polic
 
 export function toInstallmentOptions(rows: ReadonlyArray<PendingForPaymentRow>): InstallmentOption[] {
   return rows
-    .map((r) => ({ id: r.installmentId, number: r.installmentNumber, dueDate: r.dueDate, amount: r.amount, status: r.status, rendered: 0 as const }))
+    .map((r) => ({ id: r.installmentId, number: r.installmentNumber, dueDate: r.dueDate, amount: r.amount, status: r.status, rendered: 0 as const, policyId: r.policyId }))
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.number - b.number);
 }
 

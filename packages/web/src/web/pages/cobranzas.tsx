@@ -60,6 +60,7 @@ import {
   buildCollectablePoliciesQuery, parseCollectablePoliciesResponse, policySelectorKey, isPolicySelectorReady,
   groupPolicySelectorOptions, isSelectedPolicyStillSelectable, detachUnavailablePolicy,
   POLICY_NO_LONGER_AVAILABLE_MESSAGE, POLICY_SELECTOR_ERROR_MESSAGE,
+  resolveInstallmentSourcePolicies, installmentSourcesKey, upcomingPolicyLabel, formatCalendarDateAr,
 } from "@/lib/payment-policy-selector";
 import {
   type IndividualFundingFormState, type IndividualAccountFundingRowData,
@@ -254,7 +255,7 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
   // Última respuesta OK de pending-for-payment, atada a la póliza y fecha con
   // que se pidió: la desvinculación solo se decide con la lista de la póliza
   // y fecha actuales (nunca con una de otra fecha, ni tras un error de red).
-  const [collectableOptions, setCollectableOptions] = useState<{ policyId: string; paymentDate: string; options: { id: number }[] } | null>(null);
+  const [collectableOptions, setCollectableOptions] = useState<{ sourcesKey: string; paymentDate: string; options: { id: number }[] } | null>(null);
 
   // Cuenta corriente del asegurado (pago individual con saldo / deuda /
   // sobrante) — ver individual-account-funding-form.ts. Desactivada, el
@@ -366,32 +367,46 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
     setForm((f) => ({ ...detachUnavailablePolicy(f), splits: syncSingleBatchSplitAmount(f.splits, "") }));
   }, [policySelector, policySelectorCurrentKey, form.policyId, editing, manualMode]);
 
-  // Cuotas de la póliza elegida. Pago NUEVO: solo las cobrables según la
-  // regla única, para la fecha de pago elegida (misma fuente que "Cobrar en
-  // lote": GET /installments/pending-for-payment) — se vuelve a pedir al
-  // cambiar la fecha, y si la cuota ya elegida dejó de ser cobrable se
-  // desvincula. Edición de un pago existente: sin cambios (su cuota actual
-  // ya está pagada por este mismo pago; PUT revalida si se mueve a otra).
+  // Pólizas cuyas cuotas se ofrecen (pago NUEVO): la elegida y, si ya está
+  // cargada, su próxima inmediata aunque todavía no haya iniciado — solo si
+  // el selector (regla de posición del backend) la devuelve como cobrable.
+  // Elegir una cuota de la próxima pasa el pago a esa póliza; el conjunto
+  // es simétrico, así que la lista no cambia. Nunca se toca el estado de la
+  // póliza: solo se muestra y se imputa.
+  const installmentSources = editing ? [] : resolveInstallmentSourcePolicies(form.policyId, policies);
+  const installmentSourcesKeyValue = installmentSourcesKey(installmentSources);
+
+  // Cuotas de la póliza elegida (y de su próxima inmediata). Pago NUEVO:
+  // solo las cobrables según la regla única, para la fecha de pago elegida
+  // (misma fuente que "Cobrar en lote": GET /installments/pending-for-payment,
+  // una consulta por póliza) — se vuelve a pedir al cambiar la fecha, y si
+  // la cuota ya elegida dejó de ser cobrable se desvincula.
   useEffect(() => {
-    if (!form.policyId) { setInstallments([]); return; }
-    if (editing) {
-      api.get(`/api/policies/${form.policyId}/installments`).then(setInstallments).catch(() => setInstallments([]));
-      return;
-    }
+    if (editing) return;
+    if (!form.policyId || !installmentSourcesKeyValue) { setInstallments([]); return; }
     if (!looksLikeIsoDate(form.paymentDate)) return;
     let cancelled = false;
-    const policyId = form.policyId;
+    const sourcesKey = installmentSourcesKeyValue;
     const paymentDate = form.paymentDate;
-    api.get(buildPendingForPaymentQuery({ policyId, paymentDate }))
-      .then((rows: any[]) => {
+    Promise.all(sourcesKey.split(",").map((policyId) => api.get(buildPendingForPaymentQuery({ policyId, paymentDate }))))
+      .then((responses: any[][]) => {
         if (cancelled) return;
-        const options = toInstallmentOptions(rows);
+        const options = toInstallmentOptions(responses.flat());
         setInstallments(options);
-        setCollectableOptions({ policyId, paymentDate, options });
+        setCollectableOptions({ sourcesKey, paymentDate, options });
       })
       .catch(() => { if (!cancelled) setInstallments([]); });
     return () => { cancelled = true; };
-  }, [form.policyId, form.paymentDate, editing]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [installmentSourcesKeyValue, form.paymentDate, editing]);
+
+  // Edición de un pago existente: sin cambios (su cuota actual ya está
+  // pagada por este mismo pago; PUT revalida si se mueve a otra).
+  useEffect(() => {
+    if (!editing) return;
+    if (!form.policyId) { setInstallments([]); return; }
+    api.get(`/api/policies/${form.policyId}/installments`).then(setInstallments).catch(() => setInstallments([]));
+  }, [form.policyId, editing]);
 
   // Desvinculación de la cuota elegida si dejó de ser cobrable. Se decide con
   // el formulario ya confirmado (no dentro de un updater de setForm) y las
@@ -399,7 +414,7 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
   // installmentId queda "" y la condición ya no se cumple.
   useEffect(() => {
     if (editing || !collectableOptions) return;
-    if (collectableOptions.policyId !== form.policyId || collectableOptions.paymentDate !== form.paymentDate) return;
+    if (collectableOptions.sourcesKey !== installmentSourcesKeyValue || collectableOptions.paymentDate !== form.paymentDate) return;
     if (isSelectedInstallmentStillCollectable(form.installmentId, collectableOptions.options)) return;
     setInstallmentNoLongerAvailable(true);
     setForm((f) => {
@@ -457,6 +472,15 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
   const blockedByPolicySelector = !manualMode && !policySelectorReady && !editingKeepsPolicy;
   const pendingInstallments = installments.filter((i: any) => i.status !== "pagada" && i.status !== "no_exigible" && !i.rendered);
   const selectedInstallment = installments.find((i: any) => String(i.id) === form.installmentId);
+  // Con la próxima póliza en la lista, las cuotas se agrupan por póliza (null = lista simple, como siempre).
+  const installmentGroups = installmentSources.some((s) => s.upcoming)
+    ? installmentSources
+        .map((source) => ({ source, items: pendingInstallments.filter((i: any) => i.policyId === source.policyId) }))
+        .filter((g) => g.items.length > 0)
+    : null;
+  const selectedInstallmentSource = selectedInstallment
+    ? installmentSources.find((s) => s.policyId === selectedInstallment.policyId) ?? null
+    : null;
 
   const cashPeriodAvailability = resolveCashPeriodModalityAvailability(cashPeriodCandidates);
   const showCashPeriodModality = !manualMode && !editing && cashPeriodAvailability.kind === "available";
@@ -818,6 +842,9 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
                     className="w-full flex items-center justify-between px-3 py-2 bg-[#0a0f1e] border border-[#2d3748] rounded-lg text-sm text-left">
                     <span className={selectedPolicy ? "text-white" : "text-gray-500"}>
                       {selectedPolicy ? `${selectedPolicy.policy.policyNumber} — ${selectedPolicy.insured?.name}` : "Seleccionar póliza..."}
+                      {selectedPolicy?.collectable && selectedPolicy.via === "proxima_inmediata" && (
+                        <span className="text-amber-300 text-xs ml-2">{upcomingPolicyLabel(selectedPolicy.policy.startDate)}</span>
+                      )}
                     </span>
                     <ChevronDown className="w-4 h-4 text-gray-500" />
                   </button>
@@ -985,6 +1012,8 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
                         const amount = inst ? String(inst.amount) : f.amount;
                         return {
                           ...f,
+                          // Pago nuevo: una cuota de la próxima póliza se imputa a esa póliza.
+                          policyId: !editing && inst?.policyId != null ? String(inst.policyId) : f.policyId,
                           installmentId: id,
                           amount,
                           dueDate: id ? (inst?.dueDate ?? "") : "",
@@ -997,14 +1026,34 @@ export function PaymentModal({ open, onClose, onSaved, editing }: {
                     className="w-full px-3 py-2 bg-[#0a0f1e] border border-[#2d3748] rounded-lg text-sm text-white outline-none focus:border-blue-500"
                   >
                     <option value="">Sin vincular cuota específica</option>
-                    {pendingInstallments.map((inst: any) => (
-                      <option key={inst.id} value={inst.id}>
-                        Cuota #{inst.number} — vence {inst.dueDate} — {"$"}{inst.amount.toLocaleString("es-AR")}
-                      </option>
-                    ))}
+                    {installmentGroups == null
+                      ? pendingInstallments.map((inst: any) => (
+                          <option key={inst.id} value={inst.id}>
+                            Cuota #{inst.number} — vence {inst.dueDate} — {"$"}{inst.amount.toLocaleString("es-AR")}
+                          </option>
+                        ))
+                      : installmentGroups.map(({ source, items }) => (
+                          <optgroup key={source.policyId} data-testid={`installment-group-${source.policyId}`}
+                            label={source.upcoming
+                              ? `Póliza ${source.policyNumber} · ${upcomingPolicyLabel(source.startDate)}`
+                              : `Póliza ${source.policyNumber}`}>
+                            {items.map((inst: any) => (
+                              <option key={inst.id} value={inst.id}>
+                                Cuota #{inst.number} — vence {inst.dueDate} — {"$"}{inst.amount.toLocaleString("es-AR")}
+                                {source.upcoming ? ` — próxima póliza (inicia ${formatCalendarDateAr(source.startDate)})` : ""}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
                   </select>
                   {selectedInstallment && (
                     <p className="text-xs text-blue-400 mt-1">Importe auto-completado desde la cuota seleccionada.</p>
+                  )}
+                  {selectedInstallmentSource?.upcoming && (
+                    <p className="text-xs text-amber-300 mt-1" data-testid="upcoming-installment-note">
+                      Cuota de la próxima póliza {selectedInstallmentSource.policyNumber}, que inicia el{" "}
+                      {formatCalendarDateAr(selectedInstallmentSource.startDate)}. El pago se imputa a esa póliza.
+                    </p>
                   )}
                 </div>
               )}
