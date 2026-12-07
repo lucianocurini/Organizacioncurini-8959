@@ -6,10 +6,14 @@
 //    fecha, compañía y número de rendición. Si la rendición se anuló, el
 //    cheque queda acá con "devolución pendiente" hasta confirmar que la
 //    compañía lo devolvió (POST .../confirm-return).
+//  - Fuera de cartera (histórico): históricos que un administrador marcó como
+//    que ya no están, con la acción masiva de "A verificar" (POST
+//    .../mark-out-of-portfolio, migración 0039). No se reconstruye su salida:
+//    no son entregas ni cobros, y nunca se ofrecen en Rendiciones.
 // Nunca se deduce una entrega de rendiciones viejas: esas solo se muestran
 // como dato en "A verificar".
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Undo2 } from "lucide-react";
+import { AlertTriangle, Archive, CheckCircle2, Undo2 } from "lucide-react";
 
 export interface CheckDeliveryInfo {
   id: number;
@@ -42,27 +46,49 @@ export interface CheckPortfolioItem {
   historicalRemittances: Array<{ remittanceId: number; date: string; status: string }>;
   delivery?: CheckDeliveryInfo | null;
   canConfirmReturn?: boolean;
+  /** Histórico pendiente que se puede marcar fuera de cartera (lo decide el servidor). */
+  canMarkOutOfPortfolio?: boolean;
+  outOfPortfolioAt?: string | null;
+  outOfPortfolioByName?: string | null;
 }
 
-type TabKey = "enCartera" | "aVerificar" | "utilizados";
+type TabKey = "enCartera" | "aVerificar" | "utilizados" | "fueraDeCartera";
 
 export interface CheckPortfolioData {
   enCartera: CheckPortfolioItem[];
   aVerificar: CheckPortfolioItem[];
   utilizados: CheckPortfolioItem[];
-  totals: Record<TabKey, { count: number; amountCents: number }>;
+  fueraDeCartera?: CheckPortfolioItem[];
+  totals: Partial<Record<TabKey, { count: number; amountCents: number }>>;
 }
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "enCartera", label: "En cartera" },
   { key: "aVerificar", label: "A verificar" },
   { key: "utilizados", label: "Utilizados" },
+  { key: "fueraDeCartera", label: "Fuera de cartera (histórico)" },
 ];
 const EMPTY_TEXT: Record<TabKey, string> = {
   enCartera: "No hay cheques en cartera.",
   aVerificar: "No hay cheques pendientes de verificar.",
   utilizados: "Todavía no se utilizó ningún cheque en una rendición.",
+  fueraDeCartera: "No hay cheques históricos marcados fuera de cartera.",
 };
+const NO_TOTALS = { count: 0, amountCents: 0 };
+
+/** Selección de la acción masiva "Marcar como fuera de cartera" (solo pestaña A verificar). */
+export interface OutOfPortfolioSelection {
+  selectedIds: ReadonlySet<number>;
+  onToggle: (id: number) => void;
+  onToggleAll: (ids: number[], select: boolean) => void;
+  /** Abre el paso de confirmación con la cantidad a mover. */
+  onRequestMark: () => void;
+  /** Paso de confirmación abierto: cantidad e importe que se van a mover. */
+  pending: { count: number; amountCents: number } | null;
+  onConfirmMark: () => void;
+  onCancelMark: () => void;
+  busy: boolean;
+}
 const STATUS_LABEL: Record<string, string> = {
   entregado_compania: "Entregado a compañía",
   cobrado: "Cobrado",
@@ -81,7 +107,7 @@ function originLabel(o: CheckPortfolioItem["origin"]) {
 }
 
 export function CheckPortfolioView({
-  data, onConfirm, onConfirmReturn, busyId = null, error = null, tab: controlledTab, onTabChange,
+  data, onConfirm, onConfirmReturn, busyId = null, error = null, tab: controlledTab, onTabChange, selection,
 }: {
   data: CheckPortfolioData;
   onConfirm: (check: CheckPortfolioItem) => void;
@@ -90,11 +116,17 @@ export function CheckPortfolioView({
   error?: string | null;
   tab?: TabKey;
   onTabChange?: (tab: TabKey) => void;
+  /** Sin esta prop no se ofrece la acción masiva. */
+  selection?: OutOfPortfolioSelection;
 }) {
   const [ownTab, setOwnTab] = useState<TabKey>("enCartera");
   const tab = controlledTab ?? ownTab;
   const setTab = onTabChange ?? setOwnTab;
-  const rows = data[tab];
+  const rows = data[tab] ?? [];
+  const selectable = tab === "aVerificar" && selection ? rows.filter((r) => r.canMarkOutOfPortfolio) : [];
+  const showSelection = selectable.length > 0;
+  const selectedCount = selection ? selectable.filter((r) => selection.selectedIds.has(r.id)).length : 0;
+  const allSelected = showSelection && selectedCount === selectable.length;
 
   return (
     <div data-testid="check-portfolio">
@@ -108,7 +140,7 @@ export function CheckPortfolioView({
             onClick={() => setTab(t.key)}
             className={`text-xs px-3 py-1.5 rounded-lg border ${tab === t.key ? "bg-blue-600 border-blue-500 text-white" : "border-white/10 text-white/60 hover:bg-white/5"}`}
           >
-            {t.label} ({data.totals[t.key].count}) · {fmtCents(data.totals[t.key].amountCents)}
+            {t.label} ({(data.totals[t.key] ?? NO_TOTALS).count}) · {fmtCents((data.totals[t.key] ?? NO_TOTALS).amountCents)}
           </button>
         ))}
       </div>
@@ -117,6 +149,57 @@ export function CheckPortfolioView({
         <p className="text-[11px] text-white/40 mb-2" data-testid="check-portfolio-verify-note">
           Cheques cargados antes de este control que figuraban en cartera. Confirmá cada uno solo cuando lo tengas físicamente en la oficina:
           recién ahí se puede usar en una rendición. Las rendiciones donde aparece son un dato para buscarlo: no prueban que se haya entregado.
+        </p>
+      )}
+      {tab === "aVerificar" && showSelection && selection && (
+        <div className="flex flex-wrap items-center gap-3 mb-2 text-xs" data-testid="check-portfolio-bulk-bar">
+          <span className="text-white/60" data-testid="check-portfolio-selected-count">
+            {selectedCount} seleccionado{selectedCount === 1 ? "" : "s"}
+          </span>
+          <button
+            data-testid="check-portfolio-mark-out"
+            disabled={selectedCount === 0 || selection.busy || selection.pending != null}
+            onClick={selection.onRequestMark}
+            className="flex items-center gap-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white px-2.5 py-1 rounded-lg"
+          >
+            <Archive size={12} /> Marcar como fuera de cartera{selectedCount > 0 ? ` (${selectedCount})` : ""}
+          </button>
+        </div>
+      )}
+      {tab === "aVerificar" && selection?.pending && (
+        <div className="mb-3 p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs" role="alertdialog" data-testid="check-portfolio-mark-confirm">
+          <p className="text-amber-200 font-medium" data-testid="check-portfolio-mark-confirm-count">
+            Se van a mover {selection.pending.count} cheque{selection.pending.count === 1 ? "" : "s"} ({fmtCents(selection.pending.amountCents)}) a
+            «Fuera de cartera (histórico)».
+          </p>
+          <p className="text-white/50 mt-1">
+            Salen de «A verificar» y no se podrán usar en rendiciones. No se registran como entregados ni cobrados, no se crean entregas
+            ni movimientos de Caja. Si alguno cambió mientras tanto, no se marca ninguno.
+          </p>
+          <div className="flex gap-2 mt-2">
+            <button
+              data-testid="check-portfolio-mark-confirm-yes"
+              disabled={selection.busy}
+              onClick={selection.onConfirmMark}
+              className="bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white px-2.5 py-1 rounded-lg"
+            >
+              {selection.busy ? "Guardando…" : `Confirmar (${selection.pending.count})`}
+            </button>
+            <button
+              data-testid="check-portfolio-mark-confirm-no"
+              disabled={selection.busy}
+              onClick={selection.onCancelMark}
+              className="border border-white/10 text-white/70 hover:bg-white/5 px-2.5 py-1 rounded-lg"
+            >
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+      {tab === "fueraDeCartera" && (
+        <p className="text-[11px] text-white/40 mb-2" data-testid="check-portfolio-out-note">
+          Cheques históricos que figuraban en cartera y se marcaron como que ya no están. No se registró cómo salieron (no figuran como
+          entregados ni cobrados) y no se pueden usar en rendiciones.
         </p>
       )}
       {tab === "utilizados" && (
@@ -134,6 +217,18 @@ export function CheckPortfolioView({
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-xs text-white/40 border-b border-white/10">
+                {showSelection && selection && (
+                  <th className="py-2 pr-2 w-6">
+                    <input
+                      type="checkbox"
+                      aria-label="Seleccionar todos los que se pueden marcar"
+                      data-testid="check-portfolio-select-all"
+                      checked={allSelected}
+                      disabled={selection.busy || selection.pending != null}
+                      onChange={() => selection.onToggleAll(selectable.map((r) => r.id), !allSelected)}
+                    />
+                  </th>
+                )}
                 <th className="py-2 pr-3">Vence</th>
                 <th className="py-2 pr-3">Banco / N°</th>
                 <th className="py-2 pr-3">Librador</th>
@@ -156,6 +251,20 @@ export function CheckPortfolioView({
             <tbody>
               {rows.map((chk) => (
                 <tr key={chk.id} className="border-b border-white/5 align-top" data-testid={`check-row-${chk.id}`}>
+                  {showSelection && selection && (
+                    <td className="py-2 pr-2">
+                      {chk.canMarkOutOfPortfolio && (
+                        <input
+                          type="checkbox"
+                          aria-label={`Seleccionar cheque ${chk.bankName} N° ${chk.checkNumber}`}
+                          data-testid={`check-row-${chk.id}-select`}
+                          checked={selection.selectedIds.has(chk.id)}
+                          disabled={selection.busy || selection.pending != null}
+                          onChange={() => selection.onToggle(chk.id)}
+                        />
+                      )}
+                    </td>
+                  )}
                   <td className="py-2 pr-3 text-white/80">{fmtDay(chk.dueDate)}</td>
                   <td className="py-2 pr-3 text-white/80">{chk.bankName} · {chk.checkNumber}</td>
                   <td className="py-2 pr-3 text-white/60">{chk.drawerName ?? "—"}</td>
@@ -182,6 +291,11 @@ export function CheckPortfolioView({
                         {tab === "aVerificar" && chk.historicalRemittances.length > 0 && (
                           <div className="text-[11px] text-white/40" data-testid={`check-row-${chk.id}-remittances`}>
                             Figura en rendición {chk.historicalRemittances.map((r) => `#${r.remittanceId} (${fmtDay(r.date)})`).join(", ")}
+                          </div>
+                        )}
+                        {tab === "fueraDeCartera" && chk.outOfPortfolioAt && (
+                          <div className="text-[11px] text-white/40" data-testid={`check-row-${chk.id}-out`}>
+                            Marcado fuera de cartera{chk.outOfPortfolioByName ? ` por ${chk.outOfPortfolioByName}` : ""} · {fmtDay(chk.outOfPortfolioAt)}
                           </div>
                         )}
                         {chk.custodyVerification === "verificado" && (
@@ -243,15 +357,46 @@ export function CheckPortfolioPanel({ client }: {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [tab, setTab] = useState<TabKey>("enCartera");
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<number>>(new Set());
+  const [pendingMark, setPendingMark] = useState<{ ids: number[]; count: number; amountCents: number } | null>(null);
+  const [markBusy, setMarkBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      setData(await client.get("/api/cash/check-portfolio"));
+      const next: CheckPortfolioData = await client.get("/api/cash/check-portfolio");
+      setData(next);
       setLoadError(false);
+      // La selección solo conserva cheques que siguen elegibles en la lista nueva.
+      const eligible = new Set(next.aVerificar.filter((r) => r.canMarkOutOfPortfolio).map((r) => r.id));
+      setSelectedIds((prev) => new Set([...prev].filter((id) => eligible.has(id))));
     } catch {
       setLoadError(true);
     }
   }, [client]);
+
+  function requestMark() {
+    if (!data) return;
+    const rows = data.aVerificar.filter((r) => r.canMarkOutOfPortfolio && selectedIds.has(r.id));
+    if (rows.length === 0) return;
+    setActionError(null);
+    setPendingMark({ ids: rows.map((r) => r.id), count: rows.length, amountCents: rows.reduce((s, r) => s + r.amountCents, 0) });
+  }
+
+  async function confirmMark() {
+    if (!pendingMark || markBusy) return;
+    setMarkBusy(true);
+    setActionError(null);
+    try {
+      await client.post("/api/cash/check-portfolio/mark-out-of-portfolio", { checkIds: pendingMark.ids, expectedCount: pendingMark.count });
+      setSelectedIds(new Set());
+    } catch (e: any) {
+      setActionError(e?.message || "No se pudieron marcar los cheques. No se marcó ninguno.");
+    } finally {
+      setPendingMark(null);
+      setMarkBusy(false);
+      await load();
+    }
+  }
 
   useEffect(() => { load(); }, [load]);
 
@@ -285,7 +430,25 @@ export function CheckPortfolioPanel({ client }: {
       busyId={busyId}
       error={actionError}
       tab={tab}
-      onTabChange={setTab}
+      onTabChange={(t) => { setTab(t); setPendingMark(null); }}
+      selection={{
+        selectedIds,
+        onToggle: (id) => setSelectedIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(id)) next.delete(id); else next.add(id);
+          return next;
+        }),
+        onToggleAll: (ids, select) => setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) { if (select) next.add(id); else next.delete(id); }
+          return next;
+        }),
+        onRequestMark: requestMark,
+        pending: pendingMark ? { count: pendingMark.count, amountCents: pendingMark.amountCents } : null,
+        onConfirmMark: confirmMark,
+        onCancelMark: () => setPendingMark(null),
+        busy: markBusy,
+      }}
       onConfirm={(chk) => run(chk, `¿Confirmás que el cheque ${label(chk)} está físicamente en la oficina?`,
         `/api/cash/check-portfolio/${chk.id}/confirm-custody`, "No se pudo confirmar el cheque.")}
       onConfirmReturn={(chk) => run(chk, `¿Confirmás que la compañía devolvió el cheque ${label(chk)} y está físicamente en la oficina? Vuelve a En cartera.`,

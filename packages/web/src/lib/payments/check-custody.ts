@@ -13,13 +13,15 @@
 import type { ReceivedCheckStatus } from "./received-checks";
 
 export type CustodyVerification = "pendiente" | "verificado";
-export type CheckCustodyGroup = "en_cartera" | "a_verificar" | "utilizado";
+export type CheckCustodyGroup = "en_cartera" | "a_verificar" | "utilizado" | "fuera_de_cartera";
 
 export interface CheckCustodyInput {
   status: ReceivedCheckStatus | string;
   custodyVerification: CustodyVerification | string | null;
   /** Estado de la operación de origen: payment_batches.status o payments.status. */
   originStatus: string | null;
+  /** Migración 0039: un administrador marcó el cheque histórico como fuera de cartera. */
+  outOfPortfolioAt?: Date | string | number | null;
 }
 
 export interface CheckCustodyClassification {
@@ -29,29 +31,47 @@ export interface CheckCustodyClassification {
   originCancelled: boolean;
   /** Se puede confirmar que está físicamente (pasa a En cartera). */
   canConfirmCustody: boolean;
+  /**
+   * Se puede marcar "Fuera de cartera (histórico)": SOLO un cheque histórico
+   * (custody_verification='pendiente', status 'en_cartera') que sigue A
+   * verificar. Incluye los de cobro anulado legacy (también están A verificar
+   * y pueden haberse devuelto). Nunca un cheque nuevo, verificado, usado,
+   * anulado ni ya marcado.
+   */
+  canMarkOutOfPortfolio: boolean;
 }
 
 const DELIVERED_STATUSES: ReadonlySet<string> = new Set(["entregado_compania", "cobrado", "rechazado"]);
 
+function result(group: CheckCustodyGroup | null, originCancelled = false, canConfirmCustody = false, canMarkOutOfPortfolio = false): CheckCustodyClassification {
+  return { group, originCancelled, canConfirmCustody, canMarkOutOfPortfolio };
+}
+
 export function classifyCheckCustody(input: CheckCustodyInput): CheckCustodyClassification {
-  if (input.status === "anulado") return { group: null, originCancelled: false, canConfirmCustody: false };
-  if (DELIVERED_STATUSES.has(input.status)) return { group: "utilizado", originCancelled: false, canConfirmCustody: false };
+  if (input.status === "anulado") return result(null);
+  if (DELIVERED_STATUSES.has(input.status)) return result("utilizado");
   if (input.status !== "en_cartera") {
     // Vocabulario desconocido: nunca se lo da por presente.
-    return { group: "a_verificar", originCancelled: false, canConfirmCustody: false };
+    return result("a_verificar");
   }
+
+  // Marcado fuera de cartera (0039): sale de A verificar y nunca vuelve a
+  // estar disponible. status/custody_verification quedan como estaban.
+  if (input.outOfPortfolioAt != null) return result("fuera_de_cartera");
+
+  const historicalPending = input.custodyVerification === "pendiente";
 
   // Cheque 'en_cartera' cuya operación está anulada: dato legacy (antes de
   // 0028 anular no pasaba el cheque a 'anulado'). Puede haberse devuelto al
   // cliente: queda A verificar y no se puede confirmar desde acá.
   const originCancelled = input.originStatus === "anulado";
-  if (originCancelled) return { group: "a_verificar", originCancelled: true, canConfirmCustody: false };
+  if (originCancelled) return result("a_verificar", true, false, historicalPending);
 
-  if (input.custodyVerification === "pendiente") return { group: "a_verificar", originCancelled: false, canConfirmCustody: true };
+  if (historicalPending) return result("a_verificar", false, true, true);
   if (input.custodyVerification == null || input.custodyVerification === "verificado") {
-    return { group: "en_cartera", originCancelled: false, canConfirmCustody: false };
+    return result("en_cartera");
   }
-  return { group: "a_verificar", originCancelled: false, canConfirmCustody: false };
+  return result("a_verificar");
 }
 
 export interface CustodyGroupTotals {

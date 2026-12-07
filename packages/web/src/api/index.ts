@@ -91,6 +91,10 @@ import {
 class CheckPortfolioActionError extends Error {
   constructor(public status: number, message: string, public code: string) { super(message); }
 }
+/** Marcado masivo fuera de cartera rechazado: algún cheque ya no estaba pendiente (rollback completo). */
+class CheckPortfolioMarkError extends Error {
+  constructor(public changedIds: number[]) { super("CHECKS_NO_LONGER_PENDING"); }
+}
 
 // Cola en proceso para las escrituras que mueven cheques de cartera (crear o
 // anular una rendición, confirmar una devolución). Dos rendiciones
@@ -9388,7 +9392,8 @@ async function loadCheckPortfolioRows(dbOrTx: any, only?: number | number[]) {
     if (!prev || d.id > prev.id) lastDeliveryByCheckId.set(d.receivedCheckId, d);
   }
 
-  const verifierIds = [...new Set([...batchRows, ...paymentRows].map((r: any) => r.check.custodyVerifiedBy).filter((v: any) => v != null))] as number[];
+  const verifierIds = [...new Set([...batchRows, ...paymentRows]
+    .flatMap((r: any) => [r.check.custodyVerifiedBy, r.check.outOfPortfolioBy]).filter((v: any) => v != null))] as number[];
   const verifierRows = verifierIds.length > 0
     ? await dbOrTx.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, verifierIds)).all()
     : [];
@@ -9396,7 +9401,10 @@ async function loadCheckPortfolioRows(dbOrTx: any, only?: number | number[]) {
 
   const toItem = (r: any, origin: { type: "batch" | "payment"; id: number; status: string; date: string | null }, insuredDisplay: string) => {
     const chk = r.check;
-    const classification = classifyCheckCustody({ status: chk.status, custodyVerification: chk.custodyVerification, originStatus: origin.status });
+    const custodyInput = {
+      status: chk.status, custodyVerification: chk.custodyVerification, originStatus: origin.status, outOfPortfolioAt: chk.outOfPortfolioAt,
+    };
+    const classification = classifyCheckCustody(custodyInput);
     return {
       group: classification.group,
       item: {
@@ -9412,10 +9420,13 @@ async function loadCheckPortfolioRows(dbOrTx: any, only?: number | number[]) {
         custodyVerification: chk.custodyVerification as string | null,
         custodyVerifiedAt: chk.custodyVerifiedAt as Date | null,
         custodyVerifiedByName: chk.custodyVerifiedBy != null ? verifierName.get(chk.custodyVerifiedBy) ?? null : null,
+        outOfPortfolioAt: chk.outOfPortfolioAt as Date | null,
+        outOfPortfolioByName: chk.outOfPortfolioBy != null ? verifierName.get(chk.outOfPortfolioBy) ?? null : null,
         origin,
         insuredDisplay,
         originCancelled: classification.originCancelled,
         canConfirmCustody: classification.canConfirmCustody,
+        canMarkOutOfPortfolio: classification.canMarkOutOfPortfolio,
         historicalRemittances: remittancesByCheckId.get(chk.id) ?? [],
         delivery: (() => {
           const d = lastDeliveryByCheckId.get(chk.id);
@@ -9427,7 +9438,7 @@ async function loadCheckPortfolioRows(dbOrTx: any, only?: number | number[]) {
           };
         })(),
         canConfirmReturn: chk.status === "entregado_compania" && lastDeliveryByCheckId.get(chk.id)?.status === "devolucion_pendiente",
-        selectableForRemittance: isCheckSelectableForRemittance({ status: chk.status, custodyVerification: chk.custodyVerification, originStatus: origin.status }),
+        selectableForRemittance: isCheckSelectableForRemittance(custodyInput),
       },
     };
   };
@@ -9455,21 +9466,24 @@ type CheckPortfolioItem = Awaited<ReturnType<typeof loadCheckPortfolioRows>>[num
 // GET /api/cash/check-portfolio — cartera física de cheques en tres grupos.
 app.get("/cash/check-portfolio", requireAdmin(async (c: any) => {
   const rows = await loadCheckPortfolioRows(db);
-  const groups: Record<CheckCustodyGroup, CheckPortfolioItem[]> = { en_cartera: [], a_verificar: [], utilizado: [] };
+  const groups: Record<CheckCustodyGroup, CheckPortfolioItem[]> = { en_cartera: [], a_verificar: [], utilizado: [], fuera_de_cartera: [] };
   for (const r of rows) if (r.group) groups[r.group].push(r.item);
   const byDue = (a: CheckPortfolioItem, b: CheckPortfolioItem) => a.dueDate.localeCompare(b.dueDate) || a.id - b.id;
   groups.en_cartera.sort(byDue);
   groups.a_verificar.sort(byDue);
+  groups.fuera_de_cartera.sort(byDue);
   // Utilizados: los más recientes primero (fecha de entrega).
   groups.utilizado.sort((a, b) => (b.delivery?.deliveredOn ?? "").localeCompare(a.delivery?.deliveredOn ?? "") || b.id - a.id);
   return c.json({
     enCartera: groups.en_cartera,
     aVerificar: groups.a_verificar,
     utilizados: groups.utilizado,
+    fueraDeCartera: groups.fuera_de_cartera,
     totals: {
       enCartera: sumCustodyGroup(groups.en_cartera),
       aVerificar: sumCustodyGroup(groups.a_verificar),
       utilizados: sumCustodyGroup(groups.utilizado),
+      fueraDeCartera: sumCustodyGroup(groups.fuera_de_cartera),
     },
   }, 200);
 }));
@@ -9556,6 +9570,8 @@ app.post("/cash/check-portfolio/:id/confirm-custody", requireAdmin(async (c: any
       eq(receivedChecks.id, id),
       eq(receivedChecks.custodyVerification, "pendiente"),
       eq(receivedChecks.status, "en_cartera"),
+      // Un cheque marcado fuera de cartera (0039) ya no se confirma desde acá.
+      isNull(receivedChecks.outOfPortfolioAt),
     ))
     .returning({ id: receivedChecks.id });
   if (updated.length !== 1) {
@@ -9564,6 +9580,79 @@ app.post("/cash/check-portfolio/:id/confirm-custody", requireAdmin(async (c: any
 
   const [after] = await loadCheckPortfolioRows(db, id);
   return c.json({ group: after!.group, check: after!.item }, 200);
+}));
+
+// POST /api/cash/check-portfolio/mark-out-of-portfolio — acción masiva de
+// un administrador sobre cheques HISTÓRICOS que siguen "A verificar": los
+// marca "Fuera de cartera (histórico)" (migración 0039). Body:
+// { checkIds: number[], expectedCount: number } — expectedCount es la
+// cantidad que el usuario vio en la confirmación.
+//
+// Todo o nada: dentro de una transacción (y de la cola de escrituras de
+// cheques) se vuelve a leer cada cheque; si alguno ya no está pendiente
+// (alguien lo confirmó, se anuló su cobro, se usó, ya estaba marcado o no
+// es histórico) se rechaza la operación completa con 409 y no se escribe
+// nada. No cambia status ni custody_verification, no crea entregas
+// (check_deliveries) ni movimientos de Caja: solo out_of_portfolio_at/by.
+const MARK_OUT_OF_PORTFOLIO_MAX = 1000;
+app.post("/cash/check-portfolio/mark-out-of-portfolio", requireAdmin(async (c: any) => {
+  const body = await c.req.json().catch(() => null);
+  const raw = body?.checkIds;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return c.json({ error: "Elegí al menos un cheque.", code: "CHECKS_REQUIRED" }, 400);
+  }
+  const ids = raw.map((v: unknown) => Number(v));
+  if (ids.some((id: number) => !Number.isInteger(id) || id <= 0)) {
+    return c.json({ error: "Hay un cheque elegido inválido.", code: "CHECK_ID_INVALID" }, 400);
+  }
+  if (new Set(ids).size !== ids.length) {
+    return c.json({ error: "El mismo cheque está elegido dos veces.", code: "CHECK_ID_DUPLICATED" }, 400);
+  }
+  if (ids.length > MARK_OUT_OF_PORTFOLIO_MAX) {
+    return c.json({ error: `Se pueden marcar hasta ${MARK_OUT_OF_PORTFOLIO_MAX} cheques por vez.`, code: "TOO_MANY_CHECKS" }, 400);
+  }
+  if (body?.expectedCount !== ids.length) {
+    return c.json({ error: "La cantidad confirmada no coincide con los cheques elegidos. Volvé a intentar.", code: "COUNT_MISMATCH" }, 400);
+  }
+  const user = c.get("cajaUser");
+
+  try {
+    const moved = await withCheckWriteLock(() => db.transaction(async (tx) => {
+      // Relectura dentro de la transacción: misma clasificación que el listado.
+      const rows = await loadCheckPortfolioRows(tx, ids);
+      const byId = new Map(rows.map((r) => [r.item.id, r.item]));
+      const changed = ids.filter((id: number) => !byId.get(id)?.canMarkOutOfPortfolio);
+      if (changed.length > 0) {
+        throw new CheckPortfolioMarkError(changed);
+      }
+      const now = new Date();
+      // UPDATE condicional (segunda barrera): solo filas que SIGUEN históricas pendientes y sin marcar.
+      const updated = await tx.update(receivedChecks)
+        .set({ outOfPortfolioAt: now, outOfPortfolioBy: user.id, updatedAt: now })
+        .where(and(
+          inArray(receivedChecks.id, ids),
+          eq(receivedChecks.status, "en_cartera"),
+          eq(receivedChecks.custodyVerification, "pendiente"),
+          isNull(receivedChecks.outOfPortfolioAt),
+        ))
+        .returning({ id: receivedChecks.id });
+      if (updated.length !== ids.length) {
+        const done = new Set(updated.map((u: { id: number }) => u.id));
+        throw new CheckPortfolioMarkError(ids.filter((id: number) => !done.has(id)));
+      }
+      return updated.length;
+    }));
+    return c.json({ moved }, 200);
+  } catch (e: any) {
+    if (e instanceof CheckPortfolioMarkError) {
+      return c.json({
+        error: `${e.changedIds.length} de los ${ids.length} cheques elegidos ya no están pendientes de verificación. No se marcó ninguno: actualizá la lista y volvé a intentar.`,
+        code: "CHECKS_NO_LONGER_PENDING",
+        changedIds: e.changedIds,
+      }, 409);
+    }
+    throw e;
+  }
 }));
 
 // GET /api/cash/entries — listar cobros manuales
@@ -11253,6 +11342,7 @@ app.post("/remittances", requireAuth(async (c: any) => {
           if (!it) throw new RemittanceAllocationValidationError(`El cheque ${cid} no existe.`);
           if (!it.selectableForRemittance) {
             const why = it.status !== "en_cartera" ? "ya fue utilizado o anulado"
+              : it.outOfPortfolioAt != null ? "está marcado fuera de cartera (histórico)"
               : it.originCancelled ? "su cobro está anulado"
               : it.custodyVerification === "pendiente" ? "falta verificar que esté físicamente en la oficina"
               : "no está en cartera";
@@ -11341,6 +11431,7 @@ app.post("/remittances", requireAuth(async (c: any) => {
               eq(receivedChecks.id, chk.id),
               eq(receivedChecks.status, "en_cartera"),
               or(isNull(receivedChecks.custodyVerification), eq(receivedChecks.custodyVerification, "verificado")),
+              isNull(receivedChecks.outOfPortfolioAt),
             ))
             .returning({ id: receivedChecks.id });
           if (upd.length !== 1) {
