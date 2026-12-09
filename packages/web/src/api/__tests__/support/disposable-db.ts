@@ -24,7 +24,13 @@ const WITH_APPLIER = new Set([
   "0037_cash_period_payment_children.sql", "0038_received_checks_custody.sql",
 ]);
 
-export async function buildDisposableSchema(path: string): Promise<void> {
+/**
+ * opts.excludeSql: migraciones .sql (por nombre de archivo) que NO se aplican,
+ * para armar el esquema real "anterior" a una migración nueva (p. ej. la base
+ * previa a la 0039 en run-0039-….test.ts). Por defecto se aplican todas.
+ */
+export async function buildDisposableSchema(path: string, opts: { excludeSql?: readonly string[] } = {}): Promise<void> {
+  const excluded = new Set(opts.excludeSql ?? []);
   const { applyMigration0035TraceableDuplicateInvalidation } = await import("../../../lib/migrations/apply-0035-traceable-duplicate-invalidation");
   const { applyMigration0036AccountHolderFunding } = await import("../../../lib/migrations/apply-0036-account-holder-funding");
   const { applyMigration0037CashPeriodPaymentChildren } = await import("../../../lib/migrations/apply-0037-cash-period-payment-children");
@@ -50,7 +56,7 @@ export async function buildDisposableSchema(path: string): Promise<void> {
       FOREIGN KEY (template_id) REFERENCES task_templates(id) ON UPDATE no action ON DELETE no action,
       FOREIGN KEY (created_by) REFERENCES users(id) ON UPDATE no action ON DELETE no action
     )`);
-    for (const file of readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql") && !WITH_APPLIER.has(f)).sort()) {
+    for (const file of readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql") && !WITH_APPLIER.has(f) && !excluded.has(f)).sort()) {
       const sql = readFileSync(join(MIGRATIONS_DIR, file), "utf8");
       for (const stmt of sql.split("--> statement-breakpoint").map((s) => s.trim()).filter(Boolean)) sqlite.run(stmt);
     }

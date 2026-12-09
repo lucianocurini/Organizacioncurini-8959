@@ -138,6 +138,102 @@ describe("CheckPortfolioPanel", () => {
     await ui.unmount();
   });
 
+  test("Fuera de cartera: selección en A verificar, confirmación con la cantidad, POST con los ids y pestaña nueva", async () => {
+    const hist = (id: number, extra: Record<string, any> = {}) =>
+      item(id, { custodyVerification: "pendiente", canConfirmCustody: true, canMarkOutOfPortfolio: true, ...extra });
+    let state: any = portfolio([item(1)], [hist(2), hist(3), hist(4), item(5, { status: "depositado" })], []);
+    state.fueraDeCartera = [];
+    state.totals.fueraDeCartera = { count: 0, amountCents: 0 };
+    const posts: Array<{ path: string; body: any }> = [];
+    const ui = await mount({
+      get: async () => state,
+      post: async (path: string, body: any) => {
+        posts.push({ path, body });
+        const moved = state.aVerificar.filter((r: any) => body.checkIds.includes(r.id))
+          .map((r: any) => ({ ...r, canMarkOutOfPortfolio: false, canConfirmCustody: false, outOfPortfolioAt: "2028-03-06T10:00:00.000Z", outOfPortfolioByName: "QA Admin" }));
+        const rest = state.aVerificar.filter((r: any) => !body.checkIds.includes(r.id));
+        state = { ...portfolio([item(1)], rest, []), fueraDeCartera: moved };
+        state.totals.fueraDeCartera = { count: moved.length, amountCents: moved.reduce((s: number, r: any) => s + r.amountCents, 0) };
+        return { moved: moved.length };
+      },
+    });
+    expect(ui.q("[data-testid=check-portfolio-tab-fueraDeCartera]")!.textContent).toContain("Fuera de cartera (histórico) (0)");
+    await ui.click("[data-testid=check-portfolio-tab-aVerificar]");
+    // Solo los elegibles tienen casilla; sin selección el botón está deshabilitado.
+    expect(ui.q("[data-testid=check-row-5-select]")).toBeNull();
+    expect((ui.q("[data-testid=check-portfolio-mark-out]") as HTMLButtonElement).disabled).toBe(true);
+
+    await ui.click("[data-testid=check-row-2-select]");
+    await ui.click("[data-testid=check-row-4-select]");
+    expect(ui.q("[data-testid=check-portfolio-selected-count]")!.textContent).toBe("2 seleccionados");
+    await ui.click("[data-testid=check-portfolio-mark-out]");
+    // Antes de confirmar: cuántos y cuánto, sin llamar a la API.
+    expect(ui.q("[data-testid=check-portfolio-mark-confirm-count]")!.textContent).toContain("Se van a mover 2 cheques");
+    expect(ui.q("[data-testid=check-portfolio-mark-confirm-count]")!.textContent).toContain("6.000,00"); // 200.000 + 400.000 centavos (el "$" lleva espacio duro)
+    expect(posts.length).toBe(0);
+
+    await ui.click("[data-testid=check-portfolio-mark-confirm-yes]");
+    expect(posts).toEqual([{ path: "/api/cash/check-portfolio/mark-out-of-portfolio", body: { checkIds: [2, 4], expectedCount: 2 } }]);
+    expect(ui.q("[data-testid=check-row-2]")).toBeNull();
+    expect(ui.q("[data-testid=check-row-3]")).not.toBeNull();
+    expect(ui.q("[data-testid=check-portfolio-mark-confirm]")).toBeNull();
+    await ui.click("[data-testid=check-portfolio-tab-fueraDeCartera]");
+    expect(ui.q("[data-testid=check-portfolio-tab-fueraDeCartera]")!.textContent).toContain("Fuera de cartera (histórico) (2)");
+    expect(ui.q("[data-testid=check-row-4-out]")!.textContent).toContain("Marcado fuera de cartera por QA Admin · 06/03/2028");
+    expect(ui.q("[data-testid=check-row-4-select]")).toBeNull();
+    await ui.unmount();
+  });
+
+  test("Fuera de cartera: cancelar no llama a la API; seleccionar todos; un rechazo del servidor se muestra y no queda nada marcado", async () => {
+    const hist = (id: number) => item(id, { custodyVerification: "pendiente", canConfirmCustody: true, canMarkOutOfPortfolio: true });
+    const data = portfolio([], [hist(2), hist(3)], []);
+    const posts: any[] = [];
+    const ui = await mount({
+      get: async () => data,
+      post: async (_p: string, body: any) => { posts.push(body); throw new Error("1 de los 2 cheques elegidos ya no están pendientes de verificación. No se marcó ninguno: actualizá la lista y volvé a intentar."); },
+    });
+    await ui.click("[data-testid=check-portfolio-tab-aVerificar]");
+    await ui.click("[data-testid=check-portfolio-select-all]");
+    expect(ui.q("[data-testid=check-portfolio-selected-count]")!.textContent).toBe("2 seleccionados");
+    await ui.click("[data-testid=check-portfolio-mark-out]");
+    await ui.click("[data-testid=check-portfolio-mark-confirm-no]");
+    expect(ui.q("[data-testid=check-portfolio-mark-confirm]")).toBeNull();
+    expect(posts.length).toBe(0);
+
+    await ui.click("[data-testid=check-portfolio-mark-out]");
+    await ui.click("[data-testid=check-portfolio-mark-confirm-yes]");
+    expect(posts).toEqual([{ checkIds: [2, 3], expectedCount: 2 }]);
+    expect(ui.q("[data-testid=check-portfolio-error]")!.textContent).toContain("No se marcó ninguno");
+    expect(ui.q("[data-testid=check-row-2]")).not.toBeNull();
+    await ui.unmount();
+  });
+
+  test("Fuera de cartera: desde Caja un cheque marcado no ofrece «Está en la oficina» en ninguna pestaña", async () => {
+    // Defensivo: aunque llegara con canConfirmCustody=true, en «Fuera de cartera» no hay botón.
+    const marked = item(7, {
+      custodyVerification: "pendiente", canConfirmCustody: true, canMarkOutOfPortfolio: false,
+      outOfPortfolioAt: "2028-03-06T10:00:00.000Z", outOfPortfolioByName: "QA Admin",
+    });
+    const data: any = { ...portfolio([], [item(8, { custodyVerification: "pendiente", canConfirmCustody: true, canMarkOutOfPortfolio: true })], []), fueraDeCartera: [marked] };
+    data.totals.fueraDeCartera = { count: 1, amountCents: marked.amountCents };
+    const posts: string[] = [];
+    (dom.window as any).confirm = () => true;
+    const ui = await mount({ get: async () => data, post: async (p: string) => { posts.push(p); return {}; } });
+    for (const t of ["enCartera", "aVerificar", "utilizados", "fueraDeCartera"]) {
+      await ui.click(`[data-testid=check-portfolio-tab-${t}]`);
+      expect(ui.q("[data-testid=check-row-7-confirm]")).toBeNull();
+      expect(ui.q("[data-testid=check-row-7-select]")).toBeNull();
+    }
+    // Sigue visible en su pestaña, con quién y cuándo, y nunca se llamó a confirm-custody.
+    expect(ui.q("[data-testid=check-row-7-out]")!.textContent).toContain("Marcado fuera de cartera por QA Admin");
+    expect(ui.container.textContent).not.toContain("Está en la oficina");
+    expect(posts.filter((p) => p.includes("/7/confirm-custody"))).toEqual([]);
+    // Control: el histórico que sigue A verificar sí ofrece el botón.
+    await ui.click("[data-testid=check-portfolio-tab-aVerificar]");
+    expect(ui.q("[data-testid=check-row-8-confirm]")).not.toBeNull();
+    await ui.unmount();
+  });
+
   test("error de carga: mensaje con reintento", async () => {
     const ui = await mount({ get: async () => { throw new Error("x"); }, post: async () => ({}) });
     expect(ui.q("[data-testid=check-portfolio-load-error]")).not.toBeNull();

@@ -22,6 +22,7 @@ import {
 import { applyMigration0036AccountHolderFunding } from "../../lib/migrations/apply-0036-account-holder-funding";
 import type { Sql0036Client } from "../../lib/migrations/apply-0036-account-holder-funding";
 import { applyMigration0038ReceivedChecksCustody, type Sql0038Client } from "../../lib/migrations/apply-0038-received-checks-custody";
+import { applyMigration0039ReceivedChecksOutOfPortfolio, type Sql0039Client } from "../../lib/migrations/apply-0039-received-checks-out-of-portfolio";
 import { SURCHARGE_AMOUNT, SURCHARGE_AMOUNT_CENTS, type BatchItemContext } from "../../lib/payments/batches";
 
 let tmpDir: string | null = null;
@@ -209,6 +210,7 @@ async function createSchema(c: Client): Promise<void> {
 
   await applyMigration0036AccountHolderFunding(c as unknown as Sql0036Client);
   await applyMigration0038ReceivedChecksCustody(c as unknown as Sql0038Client);
+  await applyMigration0039ReceivedChecksOutOfPortfolio(c as unknown as Sql0039Client);
 }
 
 async function seedFixtures(c: Client): Promise<{ userId: number; insuredId: number; companyId: number; policyId: number }> {

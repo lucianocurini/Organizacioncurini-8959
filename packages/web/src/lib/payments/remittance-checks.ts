@@ -28,6 +28,8 @@ export function isCheckSelectableForRemittance(check: {
   status: string;
   custodyVerification: string | null;
   originStatus: string | null;
+  /** Migración 0039: un cheque marcado fuera de cartera nunca se entrega. */
+  outOfPortfolioAt?: Date | string | number | null;
 }): boolean {
   if (check.status !== "en_cartera") return false;
   return classifyCheckCustody(check).group === "en_cartera";

@@ -293,6 +293,11 @@ export const receivedChecks = sqliteTable("received_checks", {
   custodyVerification: text("custody_verification"),
   custodyVerifiedAt: integer("custody_verified_at", { mode: "timestamp" }),
   custodyVerifiedBy: integer("custody_verified_by").references(() => users.id),
+  // Migración 0039 — un administrador marcó este cheque HISTÓRICO como fuera
+  // de cartera (no se reconstruye su salida: status sigue 'en_cartera' y
+  // custody_verification sigue 'pendiente'). Nunca se entrega en una rendición.
+  outOfPortfolioAt: integer("out_of_portfolio_at", { mode: "timestamp" }),
+  outOfPortfolioBy: integer("out_of_portfolio_by").references(() => users.id),
 });
 
 // Migración 0038 (Etapa 2, bloque 2) — entrega física de un cheque de cartera
