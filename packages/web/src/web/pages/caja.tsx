@@ -8,6 +8,7 @@ import {
   Pencil,
   X,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ArrowDownCircle,
   Banknote,
@@ -28,6 +29,12 @@ import {
 import { describeCashPeriodPendingItem, formatCuotasCount } from "@/lib/rendicion-pending";
 import { CheckPortfolioPanel } from "@/components/payments/CheckPortfolio";
 import { toArgentinaCalendarDay } from "../../lib/dates/argentina-date";
+import {
+  EXPENSES_ALL_MONTHS, formatExpensesMonthLabel, isValidExpensesMonth, shiftExpensesMonth, type ExpensesMonthSelection,
+} from "../../lib/expenses-month";
+import {
+  currentArgentinaExpensesMonth, filterCajaExpensesByMonth, summarizeCajaExpenses, type CajaExpensesSummary,
+} from "@/lib/caja-gastos-month";
 import {
   ComposedChart,
   Bar,
@@ -130,6 +137,65 @@ function CajaCashPeriodRow({ item }: { item: any }) {
       <span className={`text-sm font-bold shrink-0 ${blocked ? "text-white/40 line-through" : "text-white"}`}>
         {fmtCents(d.appliedCents)}
       </span>
+    </div>
+  );
+}
+
+// Encabezado de "Gastos y Sueldos": filtro por mes y año (por fecha del
+// movimiento, mes actual de Argentina por defecto, o "Todos los meses") y
+// contadores/importes de las filas visibles. Solo presentación: el historial
+// completo se sigue cargando y los totales generales de Caja no cambian.
+// Exportado para tests (caja-gastos-month-filter.test.tsx).
+export function CajaGastosMonthHeader({ selection, onChange, summary, currentMonth }: {
+  selection: ExpensesMonthSelection;
+  onChange: (next: ExpensesMonthSelection) => void;
+  summary: CajaExpensesSummary;
+  currentMonth: string;
+}) {
+  const isAll = selection === EXPENSES_ALL_MONTHS;
+  const baseMonth = isAll ? currentMonth : selection;
+  const btn = "p-1.5 rounded-lg border border-white/10 text-white/60 hover:text-white hover:bg-white/5 disabled:opacity-30";
+  return (
+    <div className="space-y-2" data-testid="caja-gastos-month-header">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-white/40">Mes:</span>
+        <button type="button" aria-label="Mes anterior" data-testid="caja-gastos-prev" disabled={isAll}
+          onClick={() => onChange(shiftExpensesMonth(baseMonth, -1))} className={btn}><ChevronLeft size={13} /></button>
+        <input
+          type="month"
+          aria-label="Mes y año de los gastos"
+          data-testid="caja-gastos-month-input"
+          value={isAll ? "" : selection}
+          onChange={(e) => { if (isValidExpensesMonth(e.target.value)) onChange(e.target.value); }}
+          className="bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-white text-xs focus:outline-none focus:border-orange-500"
+        />
+        <button type="button" aria-label="Mes siguiente" data-testid="caja-gastos-next" disabled={isAll}
+          onClick={() => onChange(shiftExpensesMonth(baseMonth, 1))} className={btn}><ChevronRight size={13} /></button>
+        <button type="button" data-testid="caja-gastos-all"
+          onClick={() => onChange(isAll ? currentMonth : EXPENSES_ALL_MONTHS)}
+          className={`px-2.5 py-1 rounded-lg border text-xs ${isAll ? "bg-orange-600 border-orange-500 text-white" : "border-white/10 text-white/60 hover:bg-white/5"}`}>
+          {isAll ? "Volver al mes actual" : "Todos los meses"}
+        </button>
+        <span className="text-white/50" data-testid="caja-gastos-month-label">{formatExpensesMonthLabel(selection)}</span>
+      </div>
+      <div className="flex flex-wrap gap-2 text-xs" data-testid="caja-gastos-chips">
+        <span className="bg-orange-900/30 border border-orange-500/20 text-orange-400 px-3 py-1 rounded-full" data-testid="caja-gastos-chip-gastos">
+          Gastos: {summary.gastos.count}{" · "}{fmtCents(summary.gastos.amountCents)}
+        </span>
+        <span className="bg-purple-900/30 border border-purple-500/20 text-purple-400 px-3 py-1 rounded-full" data-testid="caja-gastos-chip-sueldos">
+          Sueldos: {summary.sueldos.count}{" · "}{fmtCents(summary.sueldos.amountCents)}
+        </span>
+        {summary.conciliados > 0 && (
+          <span className="bg-teal-900/30 border border-teal-500/20 text-teal-400 px-3 py-1 rounded-full" data-testid="caja-gastos-chip-conciliados">
+            Conciliados: {summary.conciliados}
+          </span>
+        )}
+        {summary.anulados > 0 && (
+          <span className="bg-red-900/30 border border-red-500/20 text-red-400 px-3 py-1 rounded-full" data-testid="caja-gastos-chip-anulados">
+            Anulados: {summary.anulados}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -762,6 +828,11 @@ export default function CajaPage() {
 
   // ── Gastos y Sueldos
   const [expenses, setExpenses] = useState<any[]>([]);
+  // Filtro de la sección Gastos y Sueldos (solo presentación; el historial completo sigue cargado).
+  const [gastosCurrentMonth] = useState(() => currentArgentinaExpensesMonth());
+  const [gastosMonth, setGastosMonth] = useState<ExpensesMonthSelection>(gastosCurrentMonth);
+  const visibleExpenses = filterCajaExpensesByMonth(expenses, gastosMonth);
+  const gastosSummary = summarizeCajaExpenses(visibleExpenses);
   const [expForm, setExpForm] = useState({
     type: "gasto_operativo",
     date: toArgentinaCalendarDay(),
@@ -1629,35 +1700,19 @@ export default function CajaPage() {
           {/* ─── Gastos y Sueldos ──────────────────────────────────────────── */}
           <Section
             title="Gastos y Sueldos"
-            badge={expenses.filter((e: any) => e.status !== "anulado").length || undefined}
+            badge={gastosSummary.activeCount || undefined}
             badgeColor="bg-orange-600"
             open={sections.gastos}
             onToggle={() => toggleSection("gastos")}
           >
             <div className="p-4 space-y-4">
-              {/* Resumen chips */}
-              {expenses.length > 0 && (
-                <div className="flex flex-wrap gap-2 text-xs">
-                  <span className="bg-orange-900/30 border border-orange-500/20 text-orange-400 px-3 py-1 rounded-full">
-                    Gastos: {expenses.filter((e: any) => e.type === "gasto_operativo" && e.status !== "anulado").length}
-                    {" · "}{fmt(expenses.filter((e: any) => e.type === "gasto_operativo" && e.status !== "anulado").reduce((s: number, e: any) => s + e.amount, 0))}
-                  </span>
-                  <span className="bg-purple-900/30 border border-purple-500/20 text-purple-400 px-3 py-1 rounded-full">
-                    Sueldos: {expenses.filter((e: any) => e.type === "sueldo" && e.status !== "anulado").length}
-                    {" · "}{fmt(expenses.filter((e: any) => e.type === "sueldo" && e.status !== "anulado").reduce((s: number, e: any) => s + e.amount, 0))}
-                  </span>
-                  {expenses.some((e: any) => e.status === "conciliado") && (
-                    <span className="bg-teal-900/30 border border-teal-500/20 text-teal-400 px-3 py-1 rounded-full">
-                      Conciliados: {expenses.filter((e: any) => e.status === "conciliado").length}
-                    </span>
-                  )}
-                  {expenses.some((e: any) => e.status === "anulado") && (
-                    <span className="bg-red-900/30 border border-red-500/20 text-red-400 px-3 py-1 rounded-full">
-                      Anulados: {expenses.filter((e: any) => e.status === "anulado").length}
-                    </span>
-                  )}
-                </div>
-              )}
+              {/* Filtro por mes + resumen chips (de las filas del mes elegido) */}
+              <CajaGastosMonthHeader
+                selection={gastosMonth}
+                onChange={setGastosMonth}
+                summary={gastosSummary}
+                currentMonth={gastosCurrentMonth}
+              />
 
               {/* Error */}
               {expError && (
@@ -1791,6 +1846,10 @@ export default function CajaPage() {
               {/* Tabla */}
               {expenses.length === 0 ? (
                 <div className="text-center py-6 text-white/30 text-sm">No hay gastos ni sueldos registrados.</div>
+              ) : visibleExpenses.length === 0 ? (
+                <div className="text-center py-6 text-white/30 text-sm" data-testid="caja-gastos-empty-month">
+                  Sin gastos ni sueldos en {formatExpensesMonthLabel(gastosMonth)}.
+                </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
@@ -1807,7 +1866,7 @@ export default function CajaPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {expenses.map((e: any) => (
+                      {visibleExpenses.map((e: any) => (
                         <tr key={e.id} className={`border-b border-white/5 hover:bg-white/3 ${e.status === "anulado" ? "opacity-50" : ""}`}>
                           <td className="py-2 pr-3">
                             {e.type === "sueldo"
