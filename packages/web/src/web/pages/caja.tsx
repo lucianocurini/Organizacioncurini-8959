@@ -200,6 +200,68 @@ export function CajaGastosMonthHeader({ selection, onChange, summary, currentMon
   );
 }
 
+// ─── Resumen — Caja de oficina ───────────────────────────────────────────────
+// Solo indicadores de cobranzas y rendiciones de asegurados. Ganancia y gastos
+// son de Caja propia (se ven en su resumen y en Comisiones / Gastos y
+// Sueldos), y "Flujo neto del período" no se muestra acá: mezcla gastos y
+// adelantos por cuotas adeudadas (estos se detallan en cada rendición). Solo
+// presentación — GET /api/cash/summary devuelve los mismos campos y fórmulas.
+// Exportados para tests (caja-oficina-resumen.test.tsx).
+export function CajaOficinaSummaryCards({ summary }: { summary: CashSummary }) {
+  return (
+    <div className="grid grid-cols-2 md:grid-cols-4 gap-3" data-testid="caja-oficina-cards">
+      {/* Diferencia de caja — saldo neto (cartera − adeudados, sin restar
+          gastos: son un movimiento de Caja propia, no de la cartera del
+          asegurado). Baja cuando se rinde una cuota real como adeudada
+          (Curini adelantó esa plata) y vuelve a subir exacto cuando se
+          registra el cobro posterior (ver POST /remittances/items/:id/collect)
+          — es el mismo campo `diferencia` que ya calculaba el backend. */}
+      <div className={`rounded-xl p-4 border ${summary.diferencia >= 0 ? "bg-green-900/20 border-green-500/30" : "bg-red-900/20 border-red-500/30"}`}>
+        <p className={`text-xs mb-1 ${summary.diferencia >= 0 ? "text-green-400/70" : "text-red-400/70"}`}>Diferencia de caja</p>
+        <p className={`text-lg font-bold ${summary.diferencia >= 0 ? "text-green-400" : "text-red-400"}`}>{fmt(summary.diferencia)}</p>
+        <p className="text-xs text-white/30 mt-0.5">En cartera − Adeudados</p>
+      </div>
+      <div className="bg-white/5 rounded-xl p-4">
+        <p className="text-xs text-white/40 mb-1">Total cobrado</p>
+        <p className="text-lg font-bold text-white">{fmt(summary.totalCobrado)}</p>
+      </div>
+      <div className="bg-white/5 rounded-xl p-4">
+        <p className="text-xs text-white/40 mb-1">Rendido</p>
+        <p className="text-lg font-bold text-orange-400">{fmt(summary.totalRendido)}</p>
+      </div>
+      <div className="bg-white/5 rounded-xl p-4" data-testid="caja-oficina-pendiente-total">
+        <p className="text-xs text-white/40 mb-1">Pendiente total de rendir</p>
+        <p className="text-lg font-bold text-blue-400">{fmt(summary.cajaNeta.total)}</p>
+        <p className="text-xs text-white/25 mt-0.5">Saldo acumulado de cuentas propias aún no rendido</p>
+      </div>
+      <div className="bg-white/5 rounded-xl p-4">
+        <p className="text-xs text-white/40 mb-1">Adeudados</p>
+        <p className="text-lg font-bold text-red-400">{fmt(summary.totalAdeudado)}</p>
+      </div>
+    </div>
+  );
+}
+
+export function CajaOficinaPeriodCards({ periodo }: { periodo: NonNullable<CashSummary["periodo"]> }) {
+  return (
+    <div className="mt-5 border-t border-white/10 pt-5" data-testid="caja-oficina-periodo">
+      <p className="text-xs text-white/30 uppercase tracking-wider mb-3 font-medium">
+        Período: {periodo.from} → {periodo.to}
+      </p>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="bg-white/5 rounded-xl p-4">
+          <p className="text-xs text-white/40 mb-1">Cobrado en el período</p>
+          <p className="text-lg font-bold text-white">{fmt(periodo.cobrado)}</p>
+        </div>
+        <div className="bg-white/5 rounded-xl p-4">
+          <p className="text-xs text-white/40 mb-1">Rendido en el período</p>
+          <p className="text-lg font-bold text-orange-400">{fmt(periodo.rendido)}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Lista "Desde Cobranzas" de cobros pendientes de rendición. Exportado solo
 // para tests (caja-pending-cash-period.test.tsx). remittancePending null =
 // /remittances/pending sin cargar o fallido: no se lista nada (fail-closed),
@@ -1119,7 +1181,7 @@ export default function CajaPage() {
 
           {/* ─── Resumen ───────────────────────────────────────────────────── */}
           <Section
-            title="Resumen de caja"
+            title="Resumen — Caja de oficina"
             open={sections.resumen}
             onToggle={() => toggleSection("resumen")}
             action={
@@ -1158,46 +1220,8 @@ export default function CajaPage() {
                     </div>
                   </div>
                 )}
-                {/* Tarjetas detalle */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                  {/* Diferencia de caja — saldo neto (cartera − adeudados, sin restar
-                      gastos: son un movimiento de Caja propia, no de la cartera del
-                      asegurado). Baja cuando se rinde una cuota real como adeudada
-                      (Curini adelantó esa plata) y vuelve a subir exacto cuando se
-                      registra el cobro posterior (ver POST /remittances/items/:id/collect)
-                      — es el mismo campo `diferencia` que ya calculaba el backend. */}
-                  <div className={`rounded-xl p-4 border ${summary.diferencia >= 0 ? "bg-green-900/20 border-green-500/30" : "bg-red-900/20 border-red-500/30"}`}>
-                    <p className={`text-xs mb-1 ${summary.diferencia >= 0 ? "text-green-400/70" : "text-red-400/70"}`}>Diferencia de caja</p>
-                    <p className={`text-lg font-bold ${summary.diferencia >= 0 ? "text-green-400" : "text-red-400"}`}>{fmt(summary.diferencia)}</p>
-                    <p className="text-xs text-white/30 mt-0.5">En cartera − Adeudados</p>
-                  </div>
-                  <div className="bg-white/5 rounded-xl p-4">
-                    <p className="text-xs text-white/40 mb-1">Total cobrado</p>
-                    <p className="text-lg font-bold text-white">{fmt(summary.totalCobrado)}</p>
-                  </div>
-                  <div className="bg-white/5 rounded-xl p-4">
-                    <p className="text-xs text-white/40 mb-1">Rendido</p>
-                    <p className="text-lg font-bold text-orange-400">{fmt(summary.totalRendido)}</p>
-                  </div>
-                  <div className="bg-white/5 rounded-xl p-4">
-                    <p className="text-xs text-white/40 mb-1">Pendiente total de rendir</p>
-                    <p className="text-lg font-bold text-blue-400">{fmt(summary.cajaNeta.total)}</p>
-                    <p className="text-xs text-white/25 mt-0.5">Saldo acumulado de cuentas propias aún no rendido</p>
-                  </div>
-                  <div className="bg-white/5 rounded-xl p-4">
-                    <p className="text-xs text-white/40 mb-1">Adeudados</p>
-                    <p className="text-lg font-bold text-red-400">{fmt(summary.totalAdeudado)}</p>
-                  </div>
-                  <div className="bg-orange-500/10 border border-orange-500/20 rounded-xl p-4">
-                    <p className="text-xs text-orange-400/70 mb-1">Gastos registrados</p>
-                    <p className="text-lg font-bold text-orange-400">-{fmt(summary.totalGastos)}</p>
-                  </div>
-                  <div className={`rounded-xl p-4 border ${summary.gananciaNeta >= 0 ? "bg-emerald-900/20 border-emerald-500/30" : "bg-red-900/20 border-red-500/30"}`}>
-                    <p className={`text-xs mb-1 ${summary.gananciaNeta >= 0 ? "text-emerald-400/70" : "text-red-400/70"}`}>Ganancia neta del mes</p>
-                    <p className={`text-lg font-bold ${summary.gananciaNeta >= 0 ? "text-emerald-400" : "text-red-400"}`}>{fmt(summary.gananciaNeta)}</p>
-                    <p className="text-xs text-white/30 mt-0.5">comisiones − gastos</p>
-                  </div>
-                </div>
+                {/* Tarjetas detalle (Caja de oficina: solo cobranzas y rendiciones) */}
+                <CajaOficinaSummaryCards summary={summary} />
 
                 {/* Desglose cartera propia */}
                 <div className="mt-4">
@@ -1264,36 +1288,7 @@ export default function CajaPage() {
                 )}
 
                 {/* ── Totales del período seleccionado ──────────────────────── */}
-                {summary.periodo && (
-                  <div className="mt-5 border-t border-white/10 pt-5">
-                    <p className="text-xs text-white/30 uppercase tracking-wider mb-3 font-medium">
-                      Período: {summary.periodo.from} → {summary.periodo.to}
-                    </p>
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                      <div className="bg-white/5 rounded-xl p-4">
-                        <p className="text-xs text-white/40 mb-1">Cobrado en el período</p>
-                        <p className="text-lg font-bold text-white">{fmt(summary.periodo.cobrado)}</p>
-                      </div>
-                      <div className="bg-white/5 rounded-xl p-4">
-                        <p className="text-xs text-white/40 mb-1">Rendido en el período</p>
-                        <p className="text-lg font-bold text-orange-400">{fmt(summary.periodo.rendido)}</p>
-                      </div>
-                      <div className="bg-white/5 rounded-xl p-4">
-                        <p className="text-xs text-white/40 mb-1">Gastos en el período</p>
-                        <p className="text-lg font-bold text-red-400">-{fmt(summary.periodo.gastos)}</p>
-                      </div>
-                      <div className={`rounded-xl p-4 border ${summary.periodo.flujoNeto >= 0 ? "bg-emerald-900/20 border-emerald-500/30" : "bg-red-900/20 border-red-500/30"}`}>
-                        <p className="text-xs text-white/40 mb-1">Flujo neto del período</p>
-                        <p className={`text-lg font-bold ${summary.periodo.flujoNeto >= 0 ? "text-emerald-400" : "text-red-400"}`}>
-                          {fmt(summary.periodo.flujoNeto)}
-                        </p>
-                        <p className="text-xs text-white/30 mt-1">
-                          Puede incluir rendiciones de cobros realizados en períodos anteriores.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
+                {summary.periodo && <CajaOficinaPeriodCards periodo={summary.periodo} />}
               </div>
             ) : (
               <div className="p-8 text-center text-white/30 text-sm">Cargando...</div>
