@@ -750,6 +750,35 @@ export function sumOwnBatchReceivedCentsForPeriod(batches: ReadonlyArray<PeriodB
   return batches.reduce((s, b) => s + (b.splitGroup === "own" ? b.receivedCents : 0), 0);
 }
 
+/**
+ * cash_entries que aportan a lo cobrado: cobradoPeriodo (las del período con
+ * método propio) y totalCobrado (las ya rendidas). Excluye:
+ *  - las anuladas (hoy: el recargo Pronto Pago de un lote anulado, ver POST
+ *    /payment-batches/:id/cancel) — no son dinero recibido;
+ *  - el recargo Pronto Pago de un payment HIJO de lote: ya está dentro del
+ *    dinero real del lote (receivedCents = base + recargo, ver
+ *    sumOwnBatchReceivedCentsForPeriod); sumarlo acá lo contaba dos veces.
+ * El recargo de un pago individual (no hijo de lote) SÍ cuenta: payments.amount
+ * de un standalone no lo incluye. batchIdByPaymentId: batchId del payment al que
+ * apunta cada recargo (null = standalone); un recargo cuyo payment no figura se
+ * conserva (no se excluye a ciegas).
+ */
+export function filterCashEntriesForCobrado<E extends { entryType: string; status?: string | null; paymentId: number | null }>(
+  entries: ReadonlyArray<E>,
+  batchIdByPaymentId: ReadonlyMap<number, number | null>
+): E[] {
+  return entries.filter((e) => {
+    if (e.status === "anulado") return false;
+    if (e.entryType === "pronto_pago_surcharge" && e.paymentId != null && batchIdByPaymentId.get(e.paymentId) != null) return false;
+    return true;
+  });
+}
+
+/** Gastos que cuentan en un período: nunca los anulados (mismo criterio que totalGastos y gastosMes). */
+export function isExpenseCountedInPeriod(e: { status?: string | null }): boolean {
+  return e.status !== "anulado";
+}
+
 // ─── Detalle de adeudados (Caja) ────────────────────────────────────────────
 //
 // Fuente única: las MISMAS filas que ya calculan totalAdeudadoRendiciones/

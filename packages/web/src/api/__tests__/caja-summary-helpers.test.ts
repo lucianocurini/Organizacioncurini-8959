@@ -24,6 +24,8 @@ import {
   AdeudadosSumMismatchError,
   calculateCajaNetaTotalCents,
   sumOwnBatchReceivedCentsForPeriod,
+  filterCashEntriesForCobrado,
+  isExpenseCountedInPeriod,
   type CarteraInconsistency,
   type BatchForCartera,
   type RemittanceDebtRowForDetalle,
@@ -1109,5 +1111,42 @@ describe("sumOwnBatchReceivedCentsForPeriod", () => {
 
   test("array vacío (sin batches en el período) suma 0", () => {
     expect(sumOwnBatchReceivedCentsForPeriod([])).toBe(0);
+  });
+});
+
+describe("filterCashEntriesForCobrado — recargo Pronto Pago una sola vez", () => {
+  const entry = (id: number, o: Partial<{ entryType: string; status: string | null; paymentId: number | null }> = {}) =>
+    ({ id, entryType: "normal", status: "activo", paymentId: null, ...o });
+  // payment 10 = hijo del lote 7; payment 20 = pago individual (sin lote).
+  const batchIdByPaymentId = new Map<number, number | null>([[10, 7], [20, null]]);
+
+  test("excluye el recargo de un hijo de lote (ya está dentro del dinero real del lote)", () => {
+    const r = filterCashEntriesForCobrado([entry(1, { entryType: "pronto_pago_surcharge", paymentId: 10 })], batchIdByPaymentId);
+    expect(r).toEqual([]);
+  });
+  test("conserva el recargo de un pago individual (payments.amount no lo incluye)", () => {
+    const e = entry(2, { entryType: "pronto_pago_surcharge", paymentId: 20 });
+    expect(filterCashEntriesForCobrado([e], batchIdByPaymentId)).toEqual([e]);
+  });
+  test("excluye cualquier entrada anulada (p. ej. el recargo de un lote anulado)", () => {
+    const r = filterCashEntriesForCobrado([
+      entry(3, { entryType: "pronto_pago_surcharge", paymentId: 20, status: "anulado" }),
+      entry(4, { status: "anulado" }),
+    ], batchIdByPaymentId);
+    expect(r).toEqual([]);
+  });
+  test("conserva los ingresos manuales normales y un recargo cuyo pago no figura (no excluye a ciegas)", () => {
+    const normal = entry(5);
+    const sinStatus = entry(6, { status: null });
+    const huerfano = entry(7, { entryType: "pronto_pago_surcharge", paymentId: 999 });
+    expect(filterCashEntriesForCobrado([normal, sinStatus, huerfano], batchIdByPaymentId)).toEqual([normal, sinStatus, huerfano]);
+  });
+});
+
+describe("isExpenseCountedInPeriod", () => {
+  test("cuenta registrados y conciliados; nunca anulados", () => {
+    expect(isExpenseCountedInPeriod({ status: "registrado" })).toBe(true);
+    expect(isExpenseCountedInPeriod({ status: "conciliado" })).toBe(true);
+    expect(isExpenseCountedInPeriod({ status: "anulado" })).toBe(false);
   });
 });

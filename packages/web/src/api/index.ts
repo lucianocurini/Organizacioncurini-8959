@@ -124,6 +124,7 @@ import {
   centsToPesos, buildAdeudadosDetalle, assertAdeudadosDetalleMatchesTotal, AdeudadosSumMismatchError,
   isContableMethod, calculateCajaNetaTotalCents, type CarteraInconsistency, type BatchForCartera,
   sumOwnBatchReceivedCentsForPeriod, type PeriodBatchForCobrado,
+  filterCashEntriesForCobrado, isExpenseCountedInPeriod,
 } from "../lib/payments/caja-summary";
 import {
   calculateBatchReceivedAppliedDifference, validateInsuredAccountMovement, InsuredAccountValidationError,
@@ -10451,8 +10452,22 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
   for (const batchId of renderedBatchIds) {
     batchRenderedCentsForTotal += batchRenderedRealCentsById.get(batchId) ?? 0;
   }
+  // El recargo Pronto Pago de un hijo de lote, una vez rendido (canal
+  // pronto_pago), queda como cash_entry rendered=1 — pero ya está dentro de
+  // batchRenderedRealCentsById (dinero real del lote = base + recargo):
+  // sumarlo de nuevo acá lo contaba dos veces. Ver filterCashEntriesForCobrado.
+  const renderedSurchargePaymentIds = [...new Set((manualRendered as any[])
+    .filter((e) => e.entryType === "pronto_pago_surcharge" && e.paymentId != null)
+    .map((e) => e.paymentId as number))];
+  const renderedSurchargeParents = renderedSurchargePaymentIds.length
+    ? await db.select({ id: payments.id, batchId: payments.batchId }).from(payments).where(inArray(payments.id, renderedSurchargePaymentIds)).all()
+    : [];
+  const manualRenderedForCobrado = filterCashEntriesForCobrado(
+    manualRendered as any[],
+    new Map<number, number | null>(renderedSurchargeParents.map((p: any) => [p.id, p.batchId])),
+  );
   const totalCobrado = cartera.total + directoCompania.total +
-    manualRendered.reduce((s: number, e: any) => s + e.amount, 0) +
+    manualRenderedForCobrado.reduce((s: number, e: any) => s + e.amount, 0) +
     centsToPesos(standaloneRenderedCents + batchRenderedCentsForTotal);
 
   // Total adeudado = adeudados de rendiciones sin pagar + legacy
@@ -10675,11 +10690,23 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
       if (info) periodBatchesForCobrado.push({ batchId, receivedCents: info.receivedCents, splitGroup: info.splitGroup });
     }
 
-    // Cash entries (rendidos + no rendidos), métodos propios, dentro del período
+    // Cash entries (rendidos + no rendidos), métodos propios, dentro del período.
+    // Sin las anuladas ni el recargo Pronto Pago de un hijo de lote (ya está
+    // dentro del dinero real del lote) — ver filterCashEntriesForCobrado.
     const allManual = [...manualInCartera, ...manualRendered];
-    const periodEntries = allManual.filter((e: any) =>
+    const periodEntriesRaw = allManual.filter((e: any) =>
       !DIRECTO_COMPANIA_LOCAL.includes(e.paymentMethod as string) &&
       e.paymentDate >= periodFrom! && e.paymentDate <= periodTo!
+    );
+    const periodSurchargePaymentIds = [...new Set(periodEntriesRaw
+      .filter((e: any) => e.entryType === "pronto_pago_surcharge" && e.paymentId != null)
+      .map((e: any) => e.paymentId as number))];
+    const periodSurchargeParents = periodSurchargePaymentIds.length
+      ? await db.select({ id: payments.id, batchId: payments.batchId }).from(payments).where(inArray(payments.id, periodSurchargePaymentIds)).all()
+      : [];
+    const periodEntries = filterCashEntriesForCobrado(
+      periodEntriesRaw as any[],
+      new Map<number, number | null>(periodSurchargeParents.map((p: any) => [p.id, p.batchId])),
     );
 
     cobradoPeriodo =
@@ -10696,9 +10723,9 @@ app.get("/cash/summary", requireAdmin(async (c: any) => {
         return s + (c ? centsToPesos(c.ownCents + c.directCents) : 0);
       }, 0);
 
-    // Gastos del período
+    // Gastos del período (sin anulados, igual que totalGastos/gastosMes)
     gastosPeriodo = allExpenses
-      .filter((e: any) => e.date >= periodFrom! && e.date <= periodTo!)
+      .filter((e: any) => isExpenseCountedInPeriod(e) && e.date >= periodFrom! && e.date <= periodTo!)
       .reduce((s: number, e: any) => s + (e.amount || 0), 0);
 
     // Adelanto del período: fechado por remittances.date (cuándo Curini puso
