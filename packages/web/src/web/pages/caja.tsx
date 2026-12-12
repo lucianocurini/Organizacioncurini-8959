@@ -210,16 +210,25 @@ export function CajaGastosMonthHeader({ selection, onChange, summary, currentMon
 export function CajaOficinaSummaryCards({ summary }: { summary: CashSummary }) {
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-3" data-testid="caja-oficina-cards">
-      {/* Diferencia de caja — saldo neto (cartera − adeudados, sin restar
-          gastos: son un movimiento de Caja propia, no de la cartera del
-          asegurado). Baja cuando se rinde una cuota real como adeudada
+      {/* Fondos esperados en oficina — mismo campo `diferencia` del backend
+          (pendiente total de rendir − totalAdeudado, sin restar gastos: son de
+          Caja propia). Baja cuando se rinde una cuota real como adeudada
           (Curini adelantó esa plata) y vuelve a subir exacto cuando se
-          registra el cobro posterior (ver POST /remittances/items/:id/collect)
-          — es el mismo campo `diferencia` que ya calculaba el backend. */}
-      <div className={`rounded-xl p-4 border ${summary.diferencia >= 0 ? "bg-green-900/20 border-green-500/30" : "bg-red-900/20 border-red-500/30"}`}>
-        <p className={`text-xs mb-1 ${summary.diferencia >= 0 ? "text-green-400/70" : "text-red-400/70"}`}>Diferencia de caja</p>
+          registra el cobro posterior (ver POST /remittances/items/:id/collect).
+          No es un arqueo: no compara contra efectivo contado, cheques físicos
+          ni saldo de cobranzas en Mercado Pago. */}
+      <div
+        data-testid="caja-oficina-fondos-esperados"
+        className={`rounded-xl p-4 border ${summary.diferencia >= 0 ? "bg-green-900/20 border-green-500/30" : "bg-red-900/20 border-red-500/30"}`}
+      >
+        <p className={`text-xs mb-1 ${summary.diferencia >= 0 ? "text-green-400/70" : "text-red-400/70"}`}>Fondos esperados en oficina</p>
         <p className={`text-lg font-bold ${summary.diferencia >= 0 ? "text-green-400" : "text-red-400"}`}>{fmt(summary.diferencia)}</p>
-        <p className="text-xs text-white/30 mt-0.5">En cartera − Adeudados</p>
+        <p className="text-xs text-white/30 mt-0.5">Fondos de cobranzas registrados menos adelantos pendientes de recuperar. No es un arqueo.</p>
+        {summary.totalAdeudadoLegacy !== 0 && (
+          <p className="text-xs text-amber-300/80 mt-1" data-testid="caja-oficina-fondos-legacy-note">
+            También resta {fmt(summary.totalAdeudadoLegacy)} del módulo anterior, a revisar.
+          </p>
+        )}
       </div>
       <div className="bg-white/5 rounded-xl p-4">
         <p className="text-xs text-white/40 mb-1">Total cobrado</p>
@@ -234,10 +243,22 @@ export function CajaOficinaSummaryCards({ summary }: { summary: CashSummary }) {
         <p className="text-lg font-bold text-blue-400">{fmt(summary.cajaNeta.total)}</p>
         <p className="text-xs text-white/25 mt-0.5">Saldo acumulado de cuentas propias aún no rendido</p>
       </div>
-      <div className="bg-white/5 rounded-xl p-4">
-        <p className="text-xs text-white/40 mb-1">Adeudados</p>
-        <p className="text-lg font-bold text-red-400">{fmt(summary.totalAdeudado)}</p>
+      {/* Adelantos por recuperar — solo adeudados de Rendiciones todavía sin
+          cobrar (totalAdeudadoRendiciones: el backend ya excluye los cobrados).
+          El módulo anterior (cash_debts) no tiene rendición ni salida de dinero
+          asociada: no se presenta como adelanto confirmado, va aparte. */}
+      <div className="bg-white/5 rounded-xl p-4" data-testid="caja-oficina-adelantos">
+        <p className="text-xs text-white/40 mb-1">Adelantos por recuperar</p>
+        <p className="text-lg font-bold text-red-400">{fmt(summary.totalAdeudadoRendiciones)}</p>
+        <p className="text-xs text-white/25 mt-0.5">Solo lo que sigue pendiente de recuperar; no incluye lo ya cobrado.</p>
       </div>
+      {summary.totalAdeudadoLegacy !== 0 && (
+        <div className="bg-amber-900/10 border border-amber-500/20 rounded-xl p-4" data-testid="caja-oficina-legacy-revisar">
+          <p className="text-xs text-amber-300/80 mb-1">Módulo anterior — a revisar</p>
+          <p className="text-lg font-bold text-amber-300">{fmt(summary.totalAdeudadoLegacy)}</p>
+          <p className="text-xs text-white/25 mt-0.5">Registros sin rendición asociada: no confirmados como adelanto.</p>
+        </div>
+      )}
     </div>
   );
 }
