@@ -176,8 +176,31 @@ import { formatAccountHolderFundingBatchSuccess, mapAccountHolderFundingBatchErr
 import { buildTitularFundingInput, buildTitularFundingDependencies } from "./payment-batch-titular-dependencies";
 import { loadAccountHolderBalanceSummary } from "./account-holder-balance";
 import { loadBatchFundingDetail } from "./payment-batch-funding-detail";
+import {
+  markInstallmentsHistoricalPaid, revertInstallmentsHistoricalPaid, listHistoricalPaidEvents,
+  HistoricalPaidNotFoundError, HistoricalPaidNotEligibleError, HistoricalPaidConflictError,
+} from "./installment-historical-paid";
+import {
+  normalizeHistoricalPaidIds, normalizeHistoricalPaidReason, HistoricalPaidInputError, isHistoricalPaidTriggerError, isSqliteBusyError,
+} from "../lib/installments/historical-paid";
 
 const app = new Hono().basePath("/api");
+
+// Migración 0040: los triggers de la base rechazan cobrar o rendir una cuota
+// marcada "Pagada (histórico)" (carrera con el marcado). Ese rechazo se
+// devuelve como 409 con un mensaje claro; cualquier otro error sigue igual que
+// el manejador por defecto de Hono (HTTPException → su respuesta; si no, 500).
+app.onError((err: any, c: any) => {
+  if (isHistoricalPaidTriggerError(err)) {
+    return c.json({
+      error: "La cuota está marcada como pagada (histórico): no admite cobros ni rendiciones. No se aplicó ningún cambio.",
+      code: "INSTALLMENT_HISTORICAL_PAID",
+    }, 409);
+  }
+  if (err && typeof err.getResponse === "function") return err.getResponse();
+  console.error(err);
+  return c.text("Internal Server Error", 500);
+});
 
 // ─── Auth Middleware ───────────────────────────────────────────────────────────
 async function getUser(c: any) {
@@ -1312,14 +1335,24 @@ app.put("/installments/:id", requireAuth(async (c: any) => {
   // duplicada (eso exige duplicateOfInstallmentId + invalidatedBy + reason
   // juntos, vía el saneamiento dedicado) ni para revertirlo — una cuota ya
   // 'duplicada' es un registro de auditoría, no editable por acá.
-  const current = await db.select({ status: policyInstallments.status }).from(policyInstallments)
-    .where(eq(policyInstallments.id, id)).get();
+  const current = await db.select({ status: policyInstallments.status, historicalPaidEventId: policyInstallments.historicalPaidEventId })
+    .from(policyInstallments).where(eq(policyInstallments.id, id)).get();
   if (!current) return c.json({ error: "La cuota no existe." }, 404);
   if (isInstallmentDuplicate(current.status)) {
     return c.json({ error: "Esta cuota fue invalidada por duplicada — no se puede editar (queda como registro de auditoría)." }, 409);
   }
   if ("status" in body && isInstallmentDuplicate(body.status)) {
     return c.json({ error: "No se puede marcar una cuota como duplicada desde esta vía — usar el saneamiento dedicado." }, 400);
+  }
+  // Migración 0040: el estado de una cuota "Pagada (histórico)" solo cambia
+  // revirtiendo la marca (queda registrado con motivo); el lápiz no puede
+  // pisarlo. Reenviar el mismo estado (la pantalla manda siempre todos los
+  // campos) no es un cambio y se acepta.
+  if (current.historicalPaidEventId != null && "status" in body && body.status !== current.status) {
+    return c.json({
+      error: "Esta cuota está marcada como pagada (histórico): para cambiar su estado usá «Revertir marca histórica» en el detalle de la póliza.",
+      code: "INSTALLMENT_HISTORICAL_PAID",
+    }, 409);
   }
 
   const update: any = {};
@@ -1333,6 +1366,63 @@ app.put("/installments/:id", requireAuth(async (c: any) => {
     .where(eq(policyInstallments.id, id))
     .returning();
   return c.json(row, 200);
+}));
+
+// ─── Cuotas "Pagada (histórico)" (Migración 0040) ────────────────────────────
+// Marcar en lote cuotas de UNA póliza como pagadas fuera de la oficina, y
+// revertirlo. Solo administradores; motivo obligatorio; todo o nada. Nunca
+// crea pagos ni toca Caja, cuenta corriente o Rendiciones. Ver
+// src/api/installment-historical-paid.ts.
+function historicalPaidRoute(action: "mark" | "revert") {
+  return requireAuth(async (c: any) => {
+    const user = c.get("user");
+    if (user?.role !== "admin") return c.json({ error: "Solo un administrador puede marcar o revertir cuotas pagadas (histórico)." }, 403);
+    const policyId = Number(c.req.param("id"));
+    if (!Number.isInteger(policyId) || policyId <= 0) return c.json({ error: "ID de póliza inválido." }, 400);
+    let body: any;
+    try { body = await c.req.json(); } catch { return c.json({ error: "Cuerpo inválido." }, 400); }
+    let installmentIds: number[];
+    let reason: string;
+    try {
+      installmentIds = normalizeHistoricalPaidIds(body?.installmentIds);
+      reason = normalizeHistoricalPaidReason(body?.reason);
+    } catch (e) {
+      if (e instanceof HistoricalPaidInputError) return c.json({ error: e.message }, 400);
+      throw e;
+    }
+    try {
+      const result = action === "mark"
+        ? await markInstallmentsHistoricalPaid(db, { policyId, installmentIds, reason, userId: user.id })
+        : await revertInstallmentsHistoricalPaid(db, { policyId, installmentIds, reason, userId: user.id, todayArgentina: toArgentinaCalendarDay() });
+      return c.json({ ok: true, ...result }, 200);
+    } catch (e) {
+      if (e instanceof HistoricalPaidNotFoundError) return c.json({ error: e.message }, 404);
+      if (e instanceof HistoricalPaidNotEligibleError) {
+        return c.json({ error: e.message, code: "HISTORICAL_PAID_NOT_ELIGIBLE", problems: e.problems }, 409);
+      }
+      if (e instanceof HistoricalPaidConflictError) {
+        return c.json({ error: e.message, code: "HISTORICAL_PAID_CONFLICT", installmentId: e.installmentId }, 409);
+      }
+      // Otra operación (un cobro, una rendición u otro marcado) tenía la base
+      // tomada: la transacción no se aplicó. Mismo sentido que un conflicto.
+      if (isSqliteBusyError(e) || isHistoricalPaidTriggerError(e)) {
+        return c.json({
+          error: "Otra operación estaba modificando estas cuotas al mismo tiempo. No se aplicó ningún cambio: actualizá la pantalla y volvé a intentar.",
+          code: "HISTORICAL_PAID_CONFLICT",
+        }, 409);
+      }
+      throw e;
+    }
+  });
+}
+app.post("/policies/:id/installments/historical-paid/mark", historicalPaidRoute("mark"));
+app.post("/policies/:id/installments/historical-paid/revert", historicalPaidRoute("revert"));
+
+// Auditoría de solo lectura (todos los eventos de la póliza, marcar y revertir).
+app.get("/policies/:id/installments/historical-paid/events", requireAuth(async (c: any) => {
+  const policyId = Number(c.req.param("id"));
+  if (!Number.isInteger(policyId) || policyId <= 0) return c.json({ error: "ID de póliza inválido." }, 400);
+  return c.json(await listHistoricalPaidEvents(db, policyId), 200);
 }));
 
 // Consulta de solo lectura: ¿se puede reconstruir el plan de cuotas de esta póliza?

@@ -36,7 +36,10 @@ import { toArgentinaCalendarDay } from "../dates/argentina-date";
 
 export async function recalculateInstallmentPaymentStatus(tx: any, installmentId: number): Promise<void> {
   const installment = await tx
-    .select({ dueDate: policyInstallments.dueDate, amount: policyInstallments.amount, status: policyInstallments.status })
+    .select({
+      dueDate: policyInstallments.dueDate, amount: policyInstallments.amount, status: policyInstallments.status,
+      historicalPaidEventId: policyInstallments.historicalPaidEventId,
+    })
     .from(policyInstallments)
     .where(eq(policyInstallments.id, installmentId))
     .get();
@@ -65,6 +68,12 @@ export async function recalculateInstallmentPaymentStatus(tx: any, installmentId
   }
 
   if (installment.status === "no_exigible") return; // conserva no_exigible — no hay pago válido que la reactive
+
+  // Migración 0040: una cuota "Pagada (histórico)" está pagada SIN un pago en
+  // la oficina (por definición no tiene ninguno) — no se reconcilia a
+  // pendiente/vencida acá. Solo sale de "pagada" revirtiendo la marca, con
+  // motivo (POST /policies/:id/installments/historical-paid/revert).
+  if (installment.historicalPaidEventId != null) return;
 
   const today = toArgentinaCalendarDay();
   const newStatus = installment.dueDate < today ? "vencida" : "pendiente";

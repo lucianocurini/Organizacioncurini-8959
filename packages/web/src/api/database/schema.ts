@@ -456,6 +456,31 @@ export const policyInstallments = sqliteTable("policy_installments", {
   invalidatedAt: integer("invalidated_at", { mode: "timestamp" }),
   invalidatedBy: integer("invalidated_by").references(() => users.id),
   invalidationReason: text("invalidation_reason"),
+  // Migración 0040 — "Pagada (histórico)": pagada fuera de la oficina, marcada
+  // por un administrador (POST /policies/:id/installments/historical-paid/mark).
+  // Apunta al evento 'marcar' vigente de installmentHistoricalPaidEvents; NULL
+  // = sin marca. La cuota queda en status 'pagada' (todos los filtros
+  // existentes la tratan como pagada); la marca solo distingue el origen:
+  // nunca hay un pago detrás. Ver src/lib/installments/historical-paid.ts.
+  historicalPaidEventId: integer("historical_paid_event_id"),
+});
+
+// Migración 0040 — auditoría de SOLO ALTA (triggers en la base impiden editar
+// o borrar) de las marcas "Pagada (histórico)". Un evento por cuota y acción;
+// operationId agrupa el lote. Revertir agrega un evento 'revertir' que apunta
+// al 'marcar' original (revertsEventId), que nunca se toca.
+export const installmentHistoricalPaidEvents = sqliteTable("installment_historical_paid_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  operationId: text("operation_id").notNull(),
+  installmentId: integer("installment_id").notNull().references(() => policyInstallments.id),
+  policyId: integer("policy_id").notNull().references(() => policies.id),
+  action: text("action").notNull(), // marcar | revertir
+  previousStatus: text("previous_status").notNull(),
+  newStatus: text("new_status").notNull(),
+  reason: text("reason").notNull(),
+  revertsEventId: integer("reverts_event_id"),
+  createdBy: integer("created_by").notNull().references(() => users.id),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
 export const rebillings = sqliteTable("rebillings", {

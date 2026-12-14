@@ -25,6 +25,9 @@ import { groupInstallmentsByRebilling, countLinkedInstallments, extractDuplicate
 import { buildQuickAddDeliveryPayload, normalizeDeliveryError } from "@/lib/deliveries-form";
 import { calculateCashPeriodDeadline, getCashPeriodDeadlineStatus } from "@/lib/cash-period-payment-form";
 import { nextRebillingSyncNotice } from "@/lib/next-rebilling-notice";
+import { useAuth } from "@/lib/auth";
+import { HistoricalPaidBar, HistoricalPaidAudit, type HistoricalPaidEventView } from "@/components/policies/HistoricalPaidControls";
+import { canSelectForHistoricalPaid, pickSelected } from "@/lib/historical-paid-selection";
 
 const typeIcons: Record<string, any> = {
   automotor: Car, motovehiculo: Bike, ecomovilidad: Zap, hogar: Home, accidentes: ShieldCheck, art: HeartPulse, comercial: Briefcase, responsabilidad_civil: Scale, cascos: HardHat, incendio: Flame,
@@ -113,9 +116,24 @@ export default function PolizaDetail() {
     return isSafeReturnTo(raw) ? raw : "/polizas";
   });
 
+  // ─── "Pagadas (histórico)" (Migración 0040) — solo administradores ─────────
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const [histSelected, setHistSelected] = useState<Set<number>>(() => new Set());
+  const [histEvents, setHistEvents] = useState<HistoricalPaidEventView[]>([]);
+  const toggleHistSelected = (id: number) => setHistSelected((s) => {
+    const next = new Set(s);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+
   const load = () => {
     setLoading(true);
     api.get(`/api/policies/${params.id}`).then(setRow).finally(() => setLoading(false));
+    // Auditoría de marcas históricas: si falla, la tabla de cuotas igual se muestra.
+    api.get(`/api/policies/${params.id}/installments/historical-paid/events`)
+      .then((ev) => setHistEvents(Array.isArray(ev) ? ev : []))
+      .catch(() => setHistEvents([]));
   };
   useEffect(load, [params.id]);
 
@@ -767,7 +785,9 @@ export default function PolizaDetail() {
                 )}
                 {realInstallmentsList.length > 0 && (
                   <span className="text-xs text-gray-600 ml-2">
-                    {realInstallmentsList.filter((i: any) => i.status === "pagada").length} pagadas ·{" "}
+                    {realInstallmentsList.filter((i: any) => i.status === "pagada").length} pagadas
+                    {realInstallmentsList.some((i: any) => i.historicalPaidEventId != null) &&
+                      ` (${realInstallmentsList.filter((i: any) => i.historicalPaidEventId != null).length} histórico)`} ·{" "}
                     {realInstallmentsList.filter((i: any) => i.status === "pendiente").length} pendientes ·{" "}
                     {realInstallmentsList.filter((i: any) => i.status === "vencida").length} vencidas
                   </span>
@@ -934,6 +954,17 @@ export default function PolizaDetail() {
                 </div>
               )}
 
+              {/* "Pagadas (histórico)" — solo administradores; el servidor vuelve a validar todo. */}
+              {isAdmin && realInstallmentsList.length > 0 && (
+                <HistoricalPaidBar
+                  client={api}
+                  policyId={p.id}
+                  selected={pickSelected(realInstallmentsList, histSelected)}
+                  onClear={() => setHistSelected(new Set())}
+                  onDone={(msg) => { toast.success(msg); load(); }}
+                />
+              )}
+
               {installmentsList.length === 0 ? (
                 <div className="bg-[#111827] border border-[#1f2937] rounded-xl px-6 py-8 text-center">
                   <ListOrdered className="w-8 h-8 text-gray-600 mx-auto mb-3" />
@@ -1013,6 +1044,7 @@ export default function PolizaDetail() {
                         <table className="w-full text-sm min-w-[560px]">
                           <thead>
                             <tr className="text-xs text-gray-500 border-b border-[#1f2937]">
+                              {isAdmin && <th className="w-8 pl-4 py-2.5"><span className="sr-only">Seleccionar</span></th>}
                               <th className="text-left px-4 py-2.5 font-medium">#</th>
                               <th className="text-left px-3 py-2.5 font-medium">Vencimiento</th>
                               <th className="text-left px-3 py-2.5 font-medium">Importe</th>
@@ -1028,6 +1060,15 @@ export default function PolizaDetail() {
                               const editData = instEdit[inst.id] || { dueDate: inst.dueDate, amount: inst.amount, notes: inst.notes || "", status: inst.status };
                               return (
                                 <tr key={inst.id} className="border-b border-[#1f2937] last:border-0 hover:bg-[#1a2540]/20 transition-colors">
+                                  {isAdmin && (
+                                    <td className="pl-4 py-2.5">
+                                      {canSelectForHistoricalPaid(inst) && (
+                                        <input type="checkbox" data-testid={`hist-paid-select-${inst.id}`}
+                                          aria-label={`Seleccionar cuota ${inst.number}`}
+                                          checked={histSelected.has(inst.id)} onChange={() => toggleHistSelected(inst.id)} />
+                                      )}
+                                    </td>
+                                  )}
                                   <td className="px-4 py-2.5 text-gray-500 font-mono text-xs">{inst.number}</td>
                                   <td className="px-3 py-2.5">
                                     {isEditing ? (
@@ -1048,7 +1089,14 @@ export default function PolizaDetail() {
                                     )}
                                   </td>
                                   <td className="px-3 py-2.5">
-                                    {isEditing ? (
+                                    {isEditing && inst.historicalPaidEventId != null ? (
+                                      // Migración 0040: el estado de una "Pagada (histórico)" solo cambia
+                                      // revirtiendo la marca (con motivo) — el lápiz no lo edita.
+                                      <span className="text-xs text-sky-300" data-testid={`hist-paid-locked-${inst.id}`}
+                                        title="Para cambiar el estado, seleccioná la cuota y usá «Revertir marca histórica».">
+                                        Pagada · histórico (estado bloqueado)
+                                      </span>
+                                    ) : isEditing ? (
                                       <select value={editData.status}
                                         onChange={e => setInstEdit(d => ({ ...d, [inst.id]: { ...editData, status: e.target.value } }))}
                                         className="px-2 py-1 bg-[#1f2937] border border-[#374151] rounded text-white text-xs outline-none focus:border-amber-500">
@@ -1056,6 +1104,13 @@ export default function PolizaDetail() {
                                         <option value="pagada">Pagada</option>
                                         <option value="vencida">Vencida</option>
                                       </select>
+                                    ) : inst.historicalPaidEventId != null ? (
+                                      <span data-testid={`hist-paid-badge-${inst.id}`}
+                                        title="Pagada fuera de la oficina: no hay un cobro registrado. Ver la auditoría más abajo."
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs border border-dashed bg-sky-500/10 text-sky-300 border-sky-500/40">
+                                        <CheckCircle2 className="w-3 h-3" />
+                                        Pagada · histórico
+                                      </span>
                                     ) : (
                                       <span className={cn("inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs border", STATUS_COLOR[inst.status] || "text-gray-400 border-gray-500/30")}>
                                         <StatusIcon className="w-3 h-3" />
@@ -1114,6 +1169,9 @@ export default function PolizaDetail() {
                 </div>
                 );
               })()}
+
+              {/* Migración 0040 — auditoría de "Pagadas (histórico)": cada marca y reversión, con usuario y motivo. */}
+              <HistoricalPaidAudit events={histEvents} />
 
               {/* Migración 0035 — auditoría de cuotas duplicadas invalidadas.
                   Solo lectura, nunca se mezcla con la tabla de cuotas reales de
