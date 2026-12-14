@@ -36,6 +36,10 @@ import {
   currentArgentinaExpensesMonth, filterCajaExpensesByMonth, summarizeCajaExpenses, type CajaExpensesSummary,
 } from "@/lib/caja-gastos-month";
 import {
+  ARQUEO_FIELD_LABELS, ARQUEO_FIELD_ORDER, computeArqueo, formatArqueoCorte, parseArsAmountToCents, pesosToCentsOrNull,
+  type ArqueoFieldKey,
+} from "@/lib/caja-arqueo";
+import {
   ComposedChart,
   Bar,
   Line,
@@ -279,6 +283,107 @@ export function CajaOficinaPeriodCards({ periodo }: { periodo: NonNullable<CashS
           <p className="text-lg font-bold text-orange-400">{fmt(periodo.rendido)}</p>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ─── Arqueo de Caja de oficina (simulador) ───────────────────────────────────
+// Compara "Fondos esperados en oficina" (summary.diferencia, tal cual lo
+// devuelve la API: no se recalcula ni se le vuelven a restar los adelantos)
+// contra efectivo contado + cheques físicos verificados + saldo de Mercado
+// Pago de cobranzas, cargados a mano. Ninguno se precarga desde el desglose
+// por medio ("Transferencias", "Cobrado con cheque, sin rendir"): no son
+// saldos físicos. Solo simula: no guarda arqueos, no genera movimientos y no
+// toca Caja Propia. Cálculo en centavos (ver src/web/lib/caja-arqueo.ts).
+// Exportado para tests (caja-arqueo-simulador.test.tsx).
+const ARQUEO_FIELD_HINTS: Record<ArqueoFieldKey, string> = {
+  efectivo: "Billetes y monedas de cobranzas contados en la oficina.",
+  cheques: "Cheques que están físicamente en la oficina y fueron verificados. No uses «Cobrado con cheque, sin rendir».",
+  mercadoPago: "Solo la parte de cobranzas: sin aportes propios ni rendimientos. No uses la tarjeta «Transferencias».",
+};
+
+export function CajaArqueoSimulator({ summary, fetchedAt }: { summary: CashSummary; fetchedAt: Date | null }) {
+  const [values, setValues] = useState<Record<ArqueoFieldKey, string>>({ efectivo: "", cheques: "", mercadoPago: "" });
+  const parsed = {
+    efectivo: parseArsAmountToCents(values.efectivo),
+    cheques: parseArsAmountToCents(values.cheques),
+    mercadoPago: parseArsAmountToCents(values.mercadoPago),
+  };
+  const expectedCents = pesosToCentsOrNull(summary.diferencia);
+  const result = computeArqueo(expectedCents, parsed);
+
+  return (
+    <div className="p-5 space-y-4" data-testid="caja-arqueo">
+      <div className="bg-white/5 rounded-xl p-4" data-testid="caja-arqueo-esperado">
+        <p className="text-xs text-white/40 mb-1">Fondos esperados en oficina</p>
+        <p className="text-lg font-bold text-white">{expectedCents === null ? "—" : fmtCents(expectedCents)}</p>
+        <p className="text-xs text-white/40 mt-1" data-testid="caja-arqueo-corte">
+          {fetchedAt ? `Resumen consultado a las ${formatArqueoCorte(fetchedAt)} (hora de Argentina).` : "Resumen sin hora de consulta."}
+        </p>
+        <p className="text-xs text-white/30 mt-0.5">
+          El efectivo, los cheques y el saldo de Mercado Pago tienen que corresponder a ese mismo momento.
+        </p>
+        {summary.totalAdeudadoLegacy !== 0 && (
+          <p className="text-xs text-amber-300/80 mt-1" data-testid="caja-arqueo-legacy-warning">
+            Atención: el importe esperado incluye una resta de {fmt(summary.totalAdeudadoLegacy)} del módulo anterior, pendiente de revisión.
+          </p>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {ARQUEO_FIELD_ORDER.map((key) => {
+          const p = parsed[key];
+          return (
+            <label key={key} className="block bg-white/5 rounded-xl p-4">
+              <span className="text-xs text-white/60">{ARQUEO_FIELD_LABELS[key]}</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                autoComplete="off"
+                placeholder="0,00"
+                data-testid={`caja-arqueo-input-${key}`}
+                value={values[key]}
+                onChange={(e) => setValues((v) => ({ ...v, [key]: e.target.value }))}
+                className={`mt-1 w-full bg-white/5 border rounded-lg px-3 py-2 text-sm text-white focus:outline-none ${
+                  p.kind === "invalid" ? "border-red-500/60" : "border-white/10 focus:border-blue-500"
+                }`}
+              />
+              <span className="block text-[11px] text-white/30 mt-1">{ARQUEO_FIELD_HINTS[key]}</span>
+              {p.kind === "invalid" && (
+                <span className="block text-[11px] text-red-400 mt-1" data-testid={`caja-arqueo-error-${key}`}>{p.message}</span>
+              )}
+            </label>
+          );
+        })}
+      </div>
+
+      <div data-testid="caja-arqueo-resultado" data-status={result.status} className="rounded-xl p-4 border border-white/10">
+        {result.status === "sin_esperado" && (
+          <p className="text-sm text-red-400">No se pudo leer «Fondos esperados en oficina»: no se calcula el arqueo.</p>
+        )}
+        {result.status === "incompleto" && (
+          <p className="text-sm text-white/50">
+            Completá los tres campos para ver el resultado. Un campo vacío no cuenta como $0
+            {result.missing.length > 0 ? ` (falta: ${result.missing.map((k) => ARQUEO_FIELD_LABELS[k]).join(", ")})` : ""}.
+          </p>
+        )}
+        {(result.status === "faltante" || result.status === "sobrante" || result.status === "cuadra") && (
+          <div className="space-y-1">
+            <p className="text-xs text-white/40">
+              Fondos reales: {fmtCents(result.realCents)} · Fondos esperados − fondos reales: {fmtCents(result.diffCents)}
+            </p>
+            <p className={`text-lg font-bold ${
+              result.status === "cuadra" ? "text-emerald-400" : result.status === "faltante" ? "text-red-400" : "text-amber-300"
+            }`} data-testid="caja-arqueo-veredicto">
+              {result.status === "cuadra" ? "Cuadra" : `${result.status === "faltante" ? "Faltante" : "Sobrante"}: ${fmtCents(result.absDiffCents)}`}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <p className="text-[11px] text-white/30">
+        Simulador: no guarda el arqueo, no genera movimientos y no modifica Caja Propia.
+      </p>
     </div>
   );
 }
@@ -849,6 +954,9 @@ export default function CajaPage() {
   const { user } = useAuth();
 
   const [summary, setSummary] = useState<CashSummary | null>(null);
+  // Momento en que llegó esa respuesta de /api/cash/summary: es el corte que
+  // muestra el simulador de arqueo junto a "Fondos esperados en oficina".
+  const [summaryFetchedAt, setSummaryFetchedAt] = useState<Date | null>(null);
   const [entries, setEntries] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
   // null = sin cargar o fallido (ver CajaPendingCobranzasList).
@@ -859,6 +967,7 @@ export default function CajaPage() {
 
   const [sections, setSections] = useState({
     resumen: true,
+    arqueo: true,
     cajaPropia: true,
     estadisticas: true,
     cobrados: true,
@@ -963,6 +1072,7 @@ export default function CajaPage() {
     // Una carga más nueva ya empezó: no mezclar esta respuesta con la suya.
     if (!request.isCurrent()) return;
     setSummary(s);
+    setSummaryFetchedAt(new Date());
     setEntries(Array.isArray(e) ? e : []);
     setPayments(Array.isArray(p) ? p : []);
     setRemittancePending(rp.ok ? rp.items : null);
@@ -1311,6 +1421,21 @@ export default function CajaPage() {
                 {/* ── Totales del período seleccionado ──────────────────────── */}
                 {summary.periodo && <CajaOficinaPeriodCards periodo={summary.periodo} />}
               </div>
+            ) : (
+              <div className="p-8 text-center text-white/30 text-sm">Cargando...</div>
+            )}
+          </Section>
+
+          {/* ─── Arqueo de Caja de oficina (simulador, no guarda nada) ────────── */}
+          <Section
+            title="Arqueo de Caja de oficina"
+            badge="Simulador"
+            badgeColor="bg-white/10"
+            open={sections.arqueo}
+            onToggle={() => toggleSection("arqueo")}
+          >
+            {summary ? (
+              <CajaArqueoSimulator summary={summary} fetchedAt={summaryFetchedAt} />
             ) : (
               <div className="p-8 text-center text-white/30 text-sm">Cargando...</div>
             )}
