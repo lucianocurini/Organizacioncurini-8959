@@ -17,6 +17,7 @@ import { buildDisposableSchema } from "./support/disposable-db";
 
 const ADMIN_SESSION = "test-session-hist-admin-001";
 const USER_SESSION = "test-session-hist-user-001";
+const SUSPENDED_SESSION = "test-session-hist-suspended-001";
 const PAYMENT_DATE = "2026-12-10";
 const RUNNER_PATH = import.meta.path;
 
@@ -122,6 +123,8 @@ async function main(): Promise<void> {
   const [plain] = await db.insert(schema.users).values({ name: "FICT-HIST Usuario", email: "fict-hist-user@test.local", password: "x", role: "user", active: 1 }).returning({ id: schema.users.id });
   await db.insert(schema.sessions).values({ id: ADMIN_SESSION, userId: admin!.id, expiresAt: new Date(Date.now() + 86400000) });
   await db.insert(schema.sessions).values({ id: USER_SESSION, userId: plain!.id, expiresAt: new Date(Date.now() + 86400000) });
+  const [suspended] = await db.insert(schema.users).values({ name: "FICT-HIST Suspendido", email: "fict-hist-susp@test.local", password: "x", role: "user", active: 0 }).returning({ id: schema.users.id });
+  await db.insert(schema.sessions).values({ id: SUSPENDED_SESSION, userId: suspended!.id, expiresAt: new Date(Date.now() + 86400000) });
   const [co] = await db.insert(schema.companies).values({ name: "FICT-HIST Compañía" }).returning({ id: schema.companies.id, name: schema.companies.name });
 
   async function call(method: string, path: string, body?: unknown, session: string | null = ADMIN_SESSION) {
@@ -189,14 +192,34 @@ async function main(): Promise<void> {
     eqv(sideTablesFingerprint(), side, "pagos, Caja, cuenta corriente, rendiciones y cheques sin filas nuevas");
   });
 
-  await check("H2. permisos: un usuario no administrador recibe 403 y sin sesión 401; nada cambia", async () => {
-    const pol = await policyWith([{ due: "2026-08-10" }]);
-    eqv((await mark(pol.policyId, pol.ids, "x", USER_SESSION)).status, 403, "marcar como usuario");
-    eqv((await mark(pol.policyId, pol.ids, "x", null)).status, 401, "marcar sin sesión");
-    ok(await mark(pol.policyId, pol.ids), [200], "marcar como admin");
-    eqv((await revert(pol.policyId, pol.ids, "x", USER_SESSION)).status, 403, "revertir como usuario");
-    eqv(installmentRow(pol.ids[0]!).status, "pagada", "sigue marcada");
-    eqv(eventsOf(pol.ids[0]!).length, 1, "un solo evento");
+  await check("H2. permisos: un usuario común marca (queda a su nombre) pero no revierte; sin sesión 401 y suspendido 403", async () => {
+    const pol = await policyWith([{ due: "2026-08-10" }, { due: "2026-09-10" }]);
+    const [first, second] = pol.ids as [number, number];
+    // Sin sesión y usuario suspendido: rechazados, nada cambia.
+    eqv((await mark(pol.policyId, pol.ids, "Pagó en la compañía", null)).status, 401, "marcar sin sesión");
+    eqv((await revert(pol.policyId, pol.ids, "Error", null)).status, 401, "revertir sin sesión");
+    eqv((await mark(pol.policyId, pol.ids, "Pagó en la compañía", SUSPENDED_SESSION)).status, 403, "marcar con usuario suspendido");
+    eqv(pol.ids.map((id) => [installmentRow(id).status, installmentRow(id).mark, eventsOf(id).length]), [["vencida", null, 0], ["vencida", null, 0]], "sin cambios");
+    // Usuario común: marca con las mismas validaciones y auditoría, sin crear nada en otras tablas.
+    const side = sideTablesFingerprint();
+    const r = ok(await mark(pol.policyId, [first], "Pagó en la compañía (usuario común)", USER_SESSION), [200], "marcar como usuario común");
+    eqv([installmentRow(first).status, installmentRow(first).mark != null], ["pagada", true], "marcada");
+    const ev = eventsOf(first);
+    eqv([ev.length, ev[0].action, ev[0].by, ev[0].reason, ev[0].op], [1, "marcar", plain!.id, "Pagó en la compañía (usuario común)", r.body.operationId], "evento a nombre del usuario común");
+    eqv(sideTablesFingerprint(), side, "sin pagos, Caja, cuenta corriente ni rendiciones nuevas");
+    // Usuario común: las validaciones del lote siguen igual (motivo obligatorio, todo o nada).
+    eqv((await mark(pol.policyId, [second], "   ", USER_SESSION)).status, 400, "motivo vacío");
+    const mixed = await mark(pol.policyId, [first, second], "Pagó", USER_SESSION);
+    eqv([mixed.status, mixed.body.code], [409, "HISTORICAL_PAID_NOT_ELIGIBLE"], "lote con una ya marcada");
+    eqv([installmentRow(second).status, eventsOf(second).length], ["vencida", 0], "todo o nada");
+    // Usuario común: NO puede revertir; la marca y su evento quedan intactos.
+    const rev = await revert(pol.policyId, [first], "Quiero revertir", USER_SESSION);
+    eqv(rev.status, 403, "revertir como usuario común");
+    assert(/administrador/.test(String(rev.body?.error)), `mensaje: ${JSON.stringify(rev.body)}`);
+    eqv([installmentRow(first).status, installmentRow(first).mark != null, eventsOf(first).length], ["pagada", true, 1], "sigue marcada, sin evento de reversión");
+    // Administrador: revierte normalmente.
+    ok(await revert(pol.policyId, [first], "Revisado por administración"), [200], "revertir como admin");
+    eqv([installmentRow(first).mark, eventsOf(first).map((e: any) => [e.action, e.by])], [null, [["marcar", plain!.id], ["revertir", admin!.id]]], "revertida por el admin");
   });
 
   await check("H3. entrada inválida: motivo vacío, sin cuotas o repetidas → 400 sin cambios", async () => {

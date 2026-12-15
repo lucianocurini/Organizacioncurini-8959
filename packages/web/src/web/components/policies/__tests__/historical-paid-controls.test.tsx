@@ -25,7 +25,7 @@ afterAll(() => {
   dom.window.close();
 });
 
-async function mountBar(selected: any[], client: any) {
+async function mountBar(selected: any[], client: any, canRevert = true) {
   const React = await import("react");
   const { act } = React;
   const { createRoot } = await import("react-dom/client");
@@ -36,7 +36,7 @@ async function mountBar(selected: any[], client: any) {
   const calls = { cleared: 0, done: [] as string[] };
   await act(async () => {
     root.render(React.createElement(HistoricalPaidBar, {
-      client, policyId: 42, selected, onClear: () => { calls.cleared++; }, onDone: (m: string) => { calls.done.push(m); },
+      client, policyId: 42, canRevert, selected, onClear: () => { calls.cleared++; }, onDone: (m: string) => { calls.done.push(m); },
     }));
   });
   const q = (id: string) => container.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
@@ -117,6 +117,39 @@ describe("HistoricalPaidBar", () => {
     await ui.click("hist-paid-confirm");
     expect(posts).toEqual([{ path: "/api/policies/42/installments/historical-paid/revert", body: { installmentIds: [5], reason: "Se marcó por error" } }]);
     expect(ui.calls.done[0]).toContain("vuelven a estar disponibles para cobrar");
+    await ui.unmount();
+  });
+});
+
+describe("HistoricalPaidBar — usuario común (sin permiso de revertir)", () => {
+  test("marca igual que un administrador (motivo, aviso y una sola confirmación)", async () => {
+    const posts: Array<{ path: string; body: any }> = [];
+    const ui = await mountBar([inst(1)], {
+      post: async (path: string, body: any) => { posts.push({ path, body }); return { ok: true, installments: [{}] }; },
+    }, false);
+    expect(ui.text("hist-paid-bar")).not.toContain("administrador");
+    await ui.click("hist-paid-open-mark");
+    expect((ui.q("hist-paid-confirm") as HTMLButtonElement).disabled).toBe(true);
+    await ui.type("hist-paid-reason", "Pagó en la compañía");
+    await ui.click("hist-paid-ack");
+    await ui.click("hist-paid-confirm");
+    expect(posts).toEqual([{ path: "/api/policies/42/installments/historical-paid/mark", body: { installmentIds: [1], reason: "Pagó en la compañía" } }]);
+    await ui.unmount();
+  });
+
+  test("con cuotas ya marcadas no ofrece revertir: avisa que lo hace un administrador y no llama a la API", async () => {
+    const posts: string[] = [];
+    const ui = await mountBar([inst(5, { status: "pagada", historicalPaidEventId: 11 })], { post: async (p: string) => { posts.push(p); return {}; } }, false);
+    expect(ui.q("hist-paid-open-revert")).toBeNull();
+    expect(ui.text("hist-paid-revert-admin-only")).toContain("Solo un administrador puede revertir");
+    expect(ui.q("hist-paid-modal")).toBeNull();
+    expect(posts).toEqual([]);
+    await ui.unmount();
+  });
+
+  test("la ayuda sin selección aclara que revertir es de un administrador", async () => {
+    const ui = await mountBar([], { post: async () => ({}) }, false);
+    expect(ui.text("hist-paid-hint")).toContain("Revertir una marca lo hace un administrador");
     await ui.unmount();
   });
 });

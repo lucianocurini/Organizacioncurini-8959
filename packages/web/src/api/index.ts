@@ -1350,7 +1350,7 @@ app.put("/installments/:id", requireAuth(async (c: any) => {
   // campos) no es un cambio y se acepta.
   if (current.historicalPaidEventId != null && "status" in body && body.status !== current.status) {
     return c.json({
-      error: "Esta cuota está marcada como pagada (histórico): para cambiar su estado usá «Revertir marca histórica» en el detalle de la póliza.",
+      error: "Esta cuota está marcada como pagada (histórico): para cambiar su estado, un administrador tiene que usar «Revertir marca histórica» en el detalle de la póliza.",
       code: "INSTALLMENT_HISTORICAL_PAID",
     }, 409);
   }
@@ -1370,13 +1370,17 @@ app.put("/installments/:id", requireAuth(async (c: any) => {
 
 // ─── Cuotas "Pagada (histórico)" (Migración 0040) ────────────────────────────
 // Marcar en lote cuotas de UNA póliza como pagadas fuera de la oficina, y
-// revertirlo. Solo administradores; motivo obligatorio; todo o nada. Nunca
-// crea pagos ni toca Caja, cuenta corriente o Rendiciones. Ver
-// src/api/installment-historical-paid.ts.
+// revertirlo. Marcar: cualquier usuario autenticado y activo (requireAuth ya
+// rechaza sin sesión y suspendidos), sin permisos de administrador. Revertir:
+// solo administradores. Motivo obligatorio; todo o nada; cada evento registra
+// quién lo hizo. Nunca crea pagos ni toca Caja, cuenta corriente o
+// Rendiciones. Ver src/api/installment-historical-paid.ts.
 function historicalPaidRoute(action: "mark" | "revert") {
   return requireAuth(async (c: any) => {
     const user = c.get("user");
-    if (user?.role !== "admin") return c.json({ error: "Solo un administrador puede marcar o revertir cuotas pagadas (histórico)." }, 403);
+    if (action === "revert" && user?.role !== "admin") {
+      return c.json({ error: "Solo un administrador puede revertir la marca de cuotas pagadas (histórico)." }, 403);
+    }
     const policyId = Number(c.req.param("id"));
     if (!Number.isInteger(policyId) || policyId <= 0) return c.json({ error: "ID de póliza inválido." }, 400);
     let body: any;

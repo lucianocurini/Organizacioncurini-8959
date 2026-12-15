@@ -1,6 +1,7 @@
 // Pólizas → Detalle → Cuotas: "Marcar como pagadas (histórico)" y "Revertir
-// marca histórica" (Migración 0040). Solo administradores (la página no monta
-// la barra para otros roles y el servidor responde 403 igual).
+// marca histórica" (Migración 0040). Marcar: cualquier usuario autenticado.
+// Revertir: solo administradores (canRevert); sin ese permiso la barra no
+// ofrece revertir y el servidor responde 403 igual.
 //
 // Una sola confirmación por lote, con motivo obligatorio. Nunca registra un
 // cobro ni toca Caja, cuenta corriente o Rendiciones: solo marca el estado
@@ -20,9 +21,11 @@ export interface HistoricalPaidClient {
 
 interface Problem { installmentId: number; number: number | null; reasons: string[] }
 
-export function HistoricalPaidBar({ client, policyId, selected, onClear, onDone }: {
+export function HistoricalPaidBar({ client, policyId, canRevert, selected, onClear, onDone }: {
   client: HistoricalPaidClient;
   policyId: number;
+  /** Solo un administrador puede revertir la marca (el servidor lo vuelve a exigir). */
+  canRevert: boolean;
   /** Cuotas seleccionadas, en el orden de la tabla. */
   selected: HistoricalPaidInstallmentView[];
   onClear: () => void;
@@ -39,7 +42,10 @@ export function HistoricalPaidBar({ client, policyId, selected, onClear, onDone 
 
   const totalCents = historicalPaidSelectionTotalCents(selected);
   const close = () => { setOpen(null); setReason(""); setAck(false); setError(null); setProblems([]); };
-  const start = (action: "mark" | "revert") => { setOpen(action); setReason(""); setAck(false); setError(null); setProblems([]); };
+  const start = (action: "mark" | "revert") => {
+    if (action === "revert" && !canRevert) return;
+    setOpen(action); setReason(""); setAck(false); setError(null); setProblems([]);
+  };
 
   async function submit() {
     if (!open || reason.trim() === "" || !ack || submitting) return;
@@ -67,7 +73,9 @@ export function HistoricalPaidBar({ client, policyId, selected, onClear, onDone 
   if (mode === "empty") {
     return (
       <p className="mb-3 text-[11px] text-gray-600" data-testid="hist-paid-hint">
-        Administrador: tildá cuotas pendientes o vencidas para marcarlas como pagadas (histórico), o cuotas con esa marca para revertirla.
+        {canRevert
+          ? "Tildá cuotas pendientes o vencidas para marcarlas como pagadas (histórico), o cuotas con esa marca para revertirla."
+          : "Tildá cuotas pendientes o vencidas para marcarlas como pagadas (histórico). Revertir una marca lo hace un administrador."}
       </p>
     );
   }
@@ -84,7 +92,12 @@ export function HistoricalPaidBar({ client, policyId, selected, onClear, onDone 
             Marcar como pagadas (histórico)
           </button>
         )}
-        {mode === "revert" && (
+        {mode === "revert" && !canRevert && (
+          <span className="text-xs text-amber-400" data-testid="hist-paid-revert-admin-only">
+            Solo un administrador puede revertir la marca histórica.
+          </span>
+        )}
+        {mode === "revert" && canRevert && (
           <button type="button" data-testid="hist-paid-open-revert" onClick={() => start("revert")}
             className="text-xs px-3 py-1 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded-lg hover:bg-amber-500/25">
             Revertir marca histórica

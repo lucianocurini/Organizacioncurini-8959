@@ -14,7 +14,7 @@ const CHILD_TIMEOUT_MS = 240_000;
 
 const EXPECTED_CHECKS = [
   "H1. marcar en lote: quedan 'pagada' con marca y un evento por cuota; nada más cambia",
-  "H2. permisos: un usuario no administrador recibe 403 y sin sesión 401; nada cambia",
+  "H2. permisos: un usuario común marca (queda a su nombre) pero no revierte; sin sesión 401 y suspendido 403",
   "H3. entrada inválida: motivo vacío, sin cuotas o repetidas → 400 sin cambios",
   "H4. todo o nada: si una cuota no es elegible no se marca ninguna y se explica cuál y por qué",
   "H5. una cuota marcada deja de ofrecerse para cobrar o rendir, y cobrarla o rendirla se rechaza",
