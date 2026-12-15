@@ -74,7 +74,8 @@ async function createSchema(c: Client): Promise<void> {
       due_date TEXT NOT NULL,
       amount REAL NOT NULL,
       status TEXT NOT NULL DEFAULT 'pendiente',
-      rendered INTEGER NOT NULL DEFAULT 0
+      rendered INTEGER NOT NULL DEFAULT 0,
+      historical_paid_event_id INTEGER -- Migración 0040 (lo lee recalculateInstallmentPaymentStatus)
     )
   `);
   await c.execute(`
