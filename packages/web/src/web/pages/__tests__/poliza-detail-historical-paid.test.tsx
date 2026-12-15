@@ -119,13 +119,19 @@ describe("Ficha — Cuotas «Pagadas (histórico)»", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  test("usuario no administrador: sin casillas ni barra (la cuota histórica se ve igual, con su etiqueta)", async () => {
+  test("usuario común: puede seleccionar y marcar cuotas pendientes o vencidas, pero no seleccionar ni revertir la histórica", async () => {
     const ui = await render("user");
     try {
-      expect(ui.container.querySelector("[data-testid^=hist-paid-select-]")).toBeNull();
-      expect(ui.q("hist-paid-hint")).toBeNull();
-      expect(ui.q("hist-paid-bar")).toBeNull();
+      expect(ui.q("hist-paid-select-201")).toBeNull();          // cobrada en la oficina
+      expect(ui.q("hist-paid-select-202")).toBeNull();          // histórica: revertir es solo de administradores
+      expect(ui.q("hist-paid-select-203")).not.toBeNull();
+      expect(ui.q("hist-paid-select-204")).not.toBeNull();
       expect(ui.q("hist-paid-badge-202")).not.toBeNull();
+      expect(ui.q("hist-paid-hint")!.textContent).toContain("Revertir una marca lo hace un administrador");
+      await ui.click(ui.q("hist-paid-select-203")!);
+      await ui.click(ui.q("hist-paid-select-204")!);
+      expect(ui.q("hist-paid-open-mark")).not.toBeNull();
+      expect(ui.q("hist-paid-open-revert")).toBeNull();
     } finally {
       await ui.unmount();
     }

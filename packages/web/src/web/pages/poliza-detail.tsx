@@ -27,7 +27,7 @@ import { calculateCashPeriodDeadline, getCashPeriodDeadlineStatus } from "@/lib/
 import { nextRebillingSyncNotice } from "@/lib/next-rebilling-notice";
 import { useAuth } from "@/lib/auth";
 import { HistoricalPaidBar, HistoricalPaidAudit, type HistoricalPaidEventView } from "@/components/policies/HistoricalPaidControls";
-import { canSelectForHistoricalPaid, pickSelected } from "@/lib/historical-paid-selection";
+import { canMarkHistoricalPaid, canSelectForHistoricalPaid, pickSelected } from "@/lib/historical-paid-selection";
 
 const typeIcons: Record<string, any> = {
   automotor: Car, motovehiculo: Bike, ecomovilidad: Zap, hogar: Home, accidentes: ShieldCheck, art: HeartPulse, comercial: Briefcase, responsabilidad_civil: Scale, cascos: HardHat, incendio: Flame,
@@ -116,9 +116,15 @@ export default function PolizaDetail() {
     return isSafeReturnTo(raw) ? raw : "/polizas";
   });
 
-  // ─── "Pagadas (histórico)" (Migración 0040) — solo administradores ─────────
+  // ─── "Pagadas (histórico)" (Migración 0040) ────────────────────────────────
+  // Marcar: cualquier usuario autenticado. Revertir: solo administradores.
+  // El servidor vuelve a validar ambos permisos y todo el lote.
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  const canMarkHistorical = !!user;
+  const canRevertHistorical = isAdmin;
+  const canSelectHistorical = (inst: any) =>
+    canRevertHistorical ? canSelectForHistoricalPaid(inst) : canMarkHistorical && canMarkHistoricalPaid(inst);
   const [histSelected, setHistSelected] = useState<Set<number>>(() => new Set());
   const [histEvents, setHistEvents] = useState<HistoricalPaidEventView[]>([]);
   const toggleHistSelected = (id: number) => setHistSelected((s) => {
@@ -954,11 +960,12 @@ export default function PolizaDetail() {
                 </div>
               )}
 
-              {/* "Pagadas (histórico)" — solo administradores; el servidor vuelve a validar todo. */}
-              {isAdmin && realInstallmentsList.length > 0 && (
+              {/* "Pagadas (histórico)" — marcar: usuarios autenticados; revertir: administradores. El servidor vuelve a validar todo. */}
+              {canMarkHistorical && realInstallmentsList.length > 0 && (
                 <HistoricalPaidBar
                   client={api}
                   policyId={p.id}
+                  canRevert={canRevertHistorical}
                   selected={pickSelected(realInstallmentsList, histSelected)}
                   onClear={() => setHistSelected(new Set())}
                   onDone={(msg) => { toast.success(msg); load(); }}
@@ -1044,7 +1051,7 @@ export default function PolizaDetail() {
                         <table className="w-full text-sm min-w-[560px]">
                           <thead>
                             <tr className="text-xs text-gray-500 border-b border-[#1f2937]">
-                              {isAdmin && <th className="w-8 pl-4 py-2.5"><span className="sr-only">Seleccionar</span></th>}
+                              {canMarkHistorical && <th className="w-8 pl-4 py-2.5"><span className="sr-only">Seleccionar</span></th>}
                               <th className="text-left px-4 py-2.5 font-medium">#</th>
                               <th className="text-left px-3 py-2.5 font-medium">Vencimiento</th>
                               <th className="text-left px-3 py-2.5 font-medium">Importe</th>
@@ -1060,9 +1067,9 @@ export default function PolizaDetail() {
                               const editData = instEdit[inst.id] || { dueDate: inst.dueDate, amount: inst.amount, notes: inst.notes || "", status: inst.status };
                               return (
                                 <tr key={inst.id} className="border-b border-[#1f2937] last:border-0 hover:bg-[#1a2540]/20 transition-colors">
-                                  {isAdmin && (
+                                  {canMarkHistorical && (
                                     <td className="pl-4 py-2.5">
-                                      {canSelectForHistoricalPaid(inst) && (
+                                      {canSelectHistorical(inst) && (
                                         <input type="checkbox" data-testid={`hist-paid-select-${inst.id}`}
                                           aria-label={`Seleccionar cuota ${inst.number}`}
                                           checked={histSelected.has(inst.id)} onChange={() => toggleHistSelected(inst.id)} />
@@ -1093,7 +1100,9 @@ export default function PolizaDetail() {
                                       // Migración 0040: el estado de una "Pagada (histórico)" solo cambia
                                       // revirtiendo la marca (con motivo) — el lápiz no lo edita.
                                       <span className="text-xs text-sky-300" data-testid={`hist-paid-locked-${inst.id}`}
-                                        title="Para cambiar el estado, seleccioná la cuota y usá «Revertir marca histórica».">
+                                        title={isAdmin
+                                          ? "Para cambiar el estado, seleccioná la cuota y usá «Revertir marca histórica»."
+                                          : "Para cambiar el estado, un administrador tiene que revertir la marca histórica."}>
                                         Pagada · histórico (estado bloqueado)
                                       </span>
                                     ) : isEditing ? (
