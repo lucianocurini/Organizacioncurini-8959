@@ -483,6 +483,29 @@ export const installmentHistoricalPaidEvents = sqliteTable("installment_historic
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
 
+// Migración 0041 — registro de SOLO ALTA (triggers en la base impiden editar o
+// borrar) de las correcciones de imputación de pagos hechas con
+// src/lib/corrections/run-reimputacion-pago.ts: quién autorizó, cuándo, el
+// motivo, el pago y las cuotas de origen y destino. Se inserta en la MISMA
+// transacción que mueve el pago; un trigger exige que el pago ya apunte a la
+// cuota destino. La aplicación no escribe en esta tabla.
+export const paymentImputationCorrections = sqliteTable("payment_imputation_corrections", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  paymentId: integer("payment_id").notNull().references(() => payments.id),
+  paymentBatchId: integer("payment_batch_id").references(() => paymentBatches.id),
+  policyId: integer("policy_id").notNull().references(() => policies.id),
+  fromInstallmentId: integer("from_installment_id").notNull().references(() => policyInstallments.id),
+  toInstallmentId: integer("to_installment_id").notNull().references(() => policyInstallments.id),
+  amountCents: integer("amount_cents").notNull(),
+  fromStatusBefore: text("from_status_before").notNull(),
+  fromStatusAfter: text("from_status_after").notNull(),
+  toStatusBefore: text("to_status_before").notNull(),
+  toStatusAfter: text("to_status_after").notNull(),
+  reason: text("reason").notNull(),
+  authorizedBy: integer("authorized_by").notNull().references(() => users.id),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+});
+
 export const rebillings = sqliteTable("rebillings", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   policyId: integer("policy_id").notNull().references(() => policies.id),
