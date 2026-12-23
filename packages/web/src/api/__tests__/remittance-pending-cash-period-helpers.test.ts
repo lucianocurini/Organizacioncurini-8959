@@ -117,6 +117,7 @@ describe("buildCashPeriodPendingItem", () => {
         id: 7, policyId: 11, rebillingId: null, periodStart: "2027-01-01", periodEnd: "2027-12-31",
         installmentCount: 4, nominalAmountCents: 40000000, discountAmountCents: 2000000,
         cashAmountCents: 38000000, receivedAmountCents: 38000000, hasChecks: false, mixedBatch: false,
+        authorizedRoundingExcessCents: 0,
       },
       blocked: false,
       blockedCode: null,

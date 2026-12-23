@@ -19,6 +19,7 @@
 // bun test packages/web/src/api/__tests__/remittance-pending-cash-period-helpers.test.ts
 
 import { classifySplitGroup, type SplitGroup } from "./splits";
+import { resolveAuthorizedRoundingExcessCents } from "./remittance-rounding";
 
 export const CASH_PERIOD_PENDING_CONCEPT = "Pago de contado";
 
@@ -93,6 +94,13 @@ export interface CashPeriodPendingSource {
    * (igual que cualquier hijo de lote, Migración 0029).
    */
   mixedBatch: boolean;
+  /**
+   * Ajustes por redondeo registrados en el cobro (payment_amount_adjustments
+   * con paymentBatchId = este lote). Se usan solo para informar el excedente
+   * positivo autorizado; POST /remittances lo vuelve a calcular en su
+   * transacción. Ausente = sin ajustes.
+   */
+  roundingAdjustments?: ReadonlyArray<{ amountCents: number }>;
   policyNumber: string | null;
   insuredName: string | null;
   companyName: string | null;
@@ -131,6 +139,11 @@ export interface CashPeriodPendingItem {
     hasChecks: boolean;
     /** Lote mixto (Migración 0037): se rinde con el medio elegido, no con los medios del lote. */
     mixedBatch: boolean;
+    /**
+     * Redondeo positivo registrado y autorizado en el cobro, que se entrega a
+     * la compañía junto con el contado (0 si no hay). Ver remittance-rounding.ts.
+     */
+    authorizedRoundingExcessCents: number;
   };
   blocked: boolean;
   blockedCode: CashPeriodPendingBlockedCode | null;
@@ -232,6 +245,16 @@ export function buildCashPeriodPendingItem(src: CashPeriodPendingSource): CashPe
       receivedAmountCents: src.mixedBatch ? src.cashAmountCents : (src.batch?.receivedAmountCents ?? null),
       hasChecks: !src.mixedBatch && src.splits.some((s) => s.method === "cheque" && s.checks.length > 0),
       mixedBatch: src.mixedBatch,
+      authorizedRoundingExcessCents: blockedCode !== null ? 0 : resolveAuthorizedRoundingExcessCents({
+        mixedBatch: src.mixedBatch,
+        batchStatus: src.batch?.status ?? null,
+        cashPeriodStatus: src.status,
+        cashPeriodRendered: src.rendered,
+        totalReceivedCents: src.batch?.totalReceivedCents ?? 0,
+        receivedAmountCents: src.batch?.receivedAmountCents ?? null,
+        cashAmountCents: src.cashAmountCents,
+        adjustments: src.roundingAdjustments ?? [],
+      }),
     },
     blocked: blockedCode !== null,
     blockedCode,

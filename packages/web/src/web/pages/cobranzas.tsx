@@ -44,6 +44,7 @@ import { RendicionChequesPicker } from "@/components/payments/RendicionChequesPi
 import {
   type AvailableCheck, chequeSelectionError, defaultDeliveryCompanyId, destinationAmountCents, sumCheckCents,
 } from "@/lib/rendicion-checks";
+import { computeRendicionAmounts, itemAuthorizedExcessCents } from "@/lib/rendicion-rounding";
 import { SURCHARGE_AMOUNT } from "../../lib/payments/batches";
 import {
   type CashPeriodGroup, type CashPeriodSearchRow,
@@ -2225,6 +2226,11 @@ function CashPeriodPendingDetail({ item }: { item: any }) {
           Recibido {fmtCents(d.receivedCents)} · Redondeo {d.roundingCents > 0 ? "+" : "−"}{fmtCents(Math.abs(d.roundingCents))}
         </p>
       )}
+      {itemAuthorizedExcessCents(item) > 0 && (
+        <p data-testid="cash-period-authorized-excess" className="text-xs text-amber-300/80">
+          Redondeo autorizado +{fmtCents(itemAuthorizedExcessCents(item))}: se entrega a la compañía · Total a entregar {fmtCents(d.appliedCents + itemAuthorizedExcessCents(item))}
+        </p>
+      )}
     </div>
   );
 }
@@ -2394,13 +2400,25 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   const totalSurchargeCount = surchargeSummary.count;
   const autoSurchargeTotal = surchargeSummary.total;
   const expectedTotal = totalSeleccionado + autoSurchargeTotal;
-  // Con cheques la suma de los medios debe coincidir al centavo; sin cheques
-  // se mantiene la tolerancia histórica de $1.
-  const breakdownMismatch = selectedChecks.length > 0
-    ? Math.round(totalBreakdown * 100) !== Math.round(expectedTotal * 100)
-    : Math.abs(totalBreakdown - expectedTotal) > 1;
   const deliveryCompanyName = companiesList.find(c => c.id === deliveryCompanyId)?.name ?? null;
-  const deliveryDestinationCents = destinationAmountCents(selectedItems, deliveryCompanyName, canal === "pronto_pago" ? autoSurchargeTotal : 0);
+  // Con cheques la suma de los medios debe coincidir al centavo; sin cheques
+  // se mantiene la tolerancia histórica de $1. Si hay pagos de contado con
+  // redondeo positivo autorizado, los medios deben ser exactamente el
+  // contractual + el excedente (que se entrega a la compañía), con o sin
+  // cheques — las mismas reglas que POST /remittances (ver rendicion-rounding.ts).
+  const rendicionAmounts = computeRendicionAmounts({
+    items: selectedItems,
+    contractualTotalCents: Math.round(expectedTotal * 100),
+    breakdownTotalCents: Math.round(totalBreakdown * 100),
+    hasChecks: selectedChecks.length > 0,
+    baseDestinationCents: destinationAmountCents(selectedItems, deliveryCompanyName, canal === "pronto_pago" ? autoSurchargeTotal : 0),
+    deliveryCompanyName,
+  });
+  const breakdownMismatch = rendicionAmounts.breakdownMismatch;
+  // Bloquea confirmar: con cheques (al centavo, como siempre) o con excedente
+  // autorizado (al centavo contra contractual + excedente, con o sin cheques).
+  const breakdownBlocksSave = breakdownMismatch && (selectedChecks.length > 0 || rendicionAmounts.authorizedExcessCents > 0);
+  const deliveryDestinationCents = rendicionAmounts.destinationCents;
   const chequesError = chequeSelectionError({
     selectedTotalCents: chequeTotalCents, companyId: deliveryCompanyId, companyName: deliveryCompanyName, destinationCents: deliveryDestinationCents,
   });
@@ -2463,8 +2481,10 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
   async function save() {
     if (selectedItems.length === 0) { toast.error("Seleccioná al menos una cuota"); return; }
     if (chequesError) { toast.error(chequesError); return; }
-    if (selectedChecks.length > 0 && breakdownMismatch) {
-      toast.error("La suma de los medios debe coincidir exactamente con el total a rendir.");
+    if (breakdownBlocksSave) {
+      toast.error(rendicionAmounts.authorizedExcessCents > 0
+        ? "La suma de los medios debe ser exactamente el total a entregar (contractual + redondeo autorizado)."
+        : "La suma de los medios debe coincidir exactamente con el total a rendir.");
       return;
     }
     setSaving(true);
@@ -2985,12 +3005,35 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                   onChangeCompany={(id) => { setDeliveryCompanyId(id); setDeliveryCompanyTouched(true); }}
                   destinationCents={deliveryDestinationCents}
                 />
+                {rendicionAmounts.authorizedExcessCents > 0 && (
+                  <div className="mt-3 space-y-0.5 text-xs" data-testid="rendicion-rounding-summary">
+                    <div className="flex justify-between items-center text-white/40">
+                      <span>Total contractual:</span>
+                      <span data-testid="rendicion-contractual-total">{fmt(expectedTotal)}</span>
+                    </div>
+                    <div className="flex justify-between items-center text-amber-300/80">
+                      <span>Excedente por redondeo autorizado (se entrega a la compañía):</span>
+                      <span data-testid="rendicion-authorized-excess">+{fmt(rendicionAmounts.authorizedExcessCents / 100)}</span>
+                    </div>
+                    <div className="flex justify-between items-center text-white/60">
+                      <span>Total a entregar:</span>
+                      <span className="font-semibold" data-testid="rendicion-total-to-deliver">{fmt(rendicionAmounts.totalToDeliverCents / 100)}</span>
+                    </div>
+                    <p className="text-amber-300/70">
+                      Los medios deben sumar exactamente el total a entregar: el excedente se entrega íntegro a la compañía.
+                    </p>
+                  </div>
+                )}
                 <div className="mt-3 flex justify-between items-center text-sm">
                   <span className="text-white/40">Total a rendir:</span>
                   <span className={cn("font-bold", breakdownMismatch ? "text-red-400" : "text-green-400")} data-testid="rendicion-breakdown-total">
                     {fmt(totalBreakdown)}
                     {breakdownMismatch && (
-                      <span className="text-xs font-normal text-red-400/70 ml-2">(esperado: {fmt(expectedTotal)})</span>
+                      <span className="text-xs font-normal text-red-400/70 ml-2">
+                        (esperado: {rendicionAmounts.authorizedExcessCents > 0
+                          ? `${fmt(rendicionAmounts.totalToDeliverCents / 100)} con el excedente autorizado`
+                          : fmt(expectedTotal)})
+                      </span>
                     )}
                   </span>
                 </div>
@@ -3058,7 +3101,7 @@ export function NuevaRendicionModal({ onClose, onSaved }: { onClose: () => void;
                 className="px-4 py-2 border border-white/10 text-white/60 hover:text-white text-sm rounded-lg transition-all">
                 ← Volver
               </button>
-              <button onClick={save} disabled={saving || chequesError != null || (selectedChecks.length > 0 && breakdownMismatch)}
+              <button onClick={save} disabled={saving || chequesError != null || breakdownBlocksSave}
                 data-testid="rendicion-confirm"
                 className="flex items-center gap-2 px-4 py-2 bg-green-600 hover:bg-green-500 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50">
                 {saving ? "Guardando..." : "Confirmar Rendición"}
