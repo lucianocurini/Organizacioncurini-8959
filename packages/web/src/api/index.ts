@@ -86,6 +86,15 @@ import {
   normalizeDeliveredCheckIds, isCheckSelectableForRemittance, validateRemittanceMeansWithChecks,
   validateChecksWithinDestination, normalizeCompanyName, toCents, RemittanceCheckSelectionError,
 } from "../lib/payments/remittance-checks";
+import {
+  resolveAuthorizedRoundingExcessCents, resolveRemittanceDeliveredTotalCents, authorizedExcessForCompany,
+  isRemittanceBreakdownMismatch, authorizedExcessMismatchMessage,
+} from "../lib/payments/remittance-rounding";
+// Rendición con pagos de contado: los medios declarados no coinciden con el
+// total (contractual; o, con excedente autorizado, contractual + excedente
+// exacto). Siempre 400, igual que el chequeo previo a la transacción del resto
+// de las rendiciones.
+class RemittanceTotalMismatchError extends Error {}
 
 /** Error de una acción sobre la cartera de cheques, con su status HTTP. */
 class CheckPortfolioActionError extends Error {
@@ -11248,10 +11257,14 @@ app.post("/remittances", requireAuth(async (c: any) => {
       return c.json({ error: "Elegí la compañía que recibe los cheques.", code: "REMITTANCE_CHECKS_COMPANY_REQUIRED" }, 400);
     }
 
-    if (Math.abs(totalPaid - finalTotalAmount) > 1) {
-      return c.json({
-        error: `El desglose declarado ($${Math.round(totalPaid)}) no coincide con el total a rendir ($${Math.round(finalTotalAmount)}).`,
-      }, 400);
+    // Con pagos de contado (source="payment_batch") este chequeo se hace dentro
+    // de la transacción: ahí se conoce el excedente por redondeo positivo
+    // autorizado de cada contado, que se entrega a la compañía. Para el resto
+    // de las rendiciones, sin cambios.
+    const hasCashPeriodItems = items.some((i: any) => i.source === "payment_batch");
+    const totalMismatchMessage = `El desglose declarado ($${Math.round(totalPaid)}) no coincide con el total a rendir ($${Math.round(finalTotalAmount)}).`;
+    if (!hasCashPeriodItems && Math.abs(totalPaid - finalTotalAmount) > 1) {
+      return c.json({ error: totalMismatchMessage }, 400);
     }
 
     const remId = await withCheckWriteLock(() => db.transaction(async (tx) => {
@@ -11366,6 +11379,48 @@ app.post("/remittances", requireAuth(async (c: any) => {
         }
       }
 
+      // ── 1a. Excedente por redondeo positivo autorizado (contado puro) ──
+      // Regla comercial: el redondeo positivo registrado y autorizado al
+      // cobrar el contado se entrega íntegro a la compañía; no genera saldo a
+      // favor ni ajustes nuevos. Se recalcula acá, dentro de la transacción,
+      // desde payment_amount_adjustments y el cobro (nunca desde el body):
+      // un solo ajuste, positivo, igual a recibido − aplicado, dentro del
+      // tope de 500 centavos. El importe contractual del ítem no cambia.
+      const pureCashPeriodBatchIds = paymentBatchSourceItems
+        .map((i: any) => i.sourceId as number)
+        .filter((id: number) => !mixedCashPeriodBatchIds.has(id));
+      const roundingAdjustmentRows = pureCashPeriodBatchIds.length
+        ? await tx.select({ paymentBatchId: paymentAmountAdjustments.paymentBatchId, amountCents: paymentAmountAdjustments.amountCents })
+          .from(paymentAmountAdjustments).where(inArray(paymentAmountAdjustments.paymentBatchId, pureCashPeriodBatchIds)).all()
+        : [];
+      const authorizedExcessByBatchId = new Map<number, number>();
+      for (const batchId of pureCashPeriodBatchIds) {
+        const r = cashPeriodBatchRowsById.get(batchId)!;
+        const excess = resolveAuthorizedRoundingExcessCents({
+          mixedBatch: false,
+          batchStatus: r.batch.status,
+          cashPeriodStatus: r.cashPeriodPayment.status,
+          cashPeriodRendered: r.cashPeriodPayment.rendered,
+          totalReceivedCents: r.batch.totalReceivedCents,
+          receivedAmountCents: r.batch.receivedAmountCents,
+          cashAmountCents: r.cashPeriodPayment.cashAmountCents,
+          adjustments: (roundingAdjustmentRows as any[]).filter((a) => a.paymentBatchId === batchId),
+        });
+        if (excess > 0) authorizedExcessByBatchId.set(batchId, excess);
+      }
+      const authorizedExcessCents = [...authorizedExcessByBatchId.values()].reduce((s, v) => s + v, 0);
+      // Regla definitiva: con excedente autorizado, los medios deben ser
+      // exactamente contractual + excedente, con o sin cheques (sin la
+      // tolerancia general de $1). Sin excedente, igual que siempre.
+      const deliveredTotalCents = resolveRemittanceDeliveredTotalCents({ totalCents, authorizedExcessCents });
+      const excessDelivered = authorizedExcessCents > 0;
+      if (excessDelivered && isRemittanceBreakdownMismatch({ breakdownTotalCents, totalCents, authorizedExcessCents, hasChecks: deliveredCheckIds.length > 0 })) {
+        throw new RemittanceTotalMismatchError(authorizedExcessMismatchMessage({ breakdownTotalCents, totalCents, authorizedExcessCents }));
+      }
+      if (hasCashPeriodItems && !excessDelivered && Math.abs(breakdownTotalCents - totalCents) > 100) {
+        throw new RemittanceTotalMismatchError(totalMismatchMessage);
+      }
+
       const paymentIds = paymentSourceItems.map((i: any) => i.sourceId);
       const paymentRows = paymentIds.length
         ? await tx.select().from(payments).where(inArray(payments.id, paymentIds)).all()
@@ -11472,7 +11527,7 @@ app.post("/remittances", requireAuth(async (c: any) => {
           return { id: it.id, amountCents: it.amountCents };
         });
         const meansError = validateRemittanceMeansWithChecks({
-          chequeCents, breakdownTotalCents, totalCents, selectedCheckAmountsCents: selected.map((s) => s.amountCents),
+          chequeCents, breakdownTotalCents, totalCents: deliveredTotalCents, selectedCheckAmountsCents: selected.map((s) => s.amountCents),
         });
         if (meansError) throw new RemittanceCheckSelectionError(meansError);
 
@@ -11507,6 +11562,16 @@ app.post("/remittances", requireAuth(async (c: any) => {
         for (const s of surchargeRowsTx as any[]) {
           const owner = s.paymentId != null ? paymentCompanyName(paymentsById.get(s.paymentId)) : s.companyName;
           if (normalizeCompanyName(owner) === target) destinationCents += toCents(s.amount);
+        }
+        // Excedente autorizado (siempre se entrega): solo el de los contados
+        // de ESTA compañía amplía su tope (nunca compensa lo de otra).
+        if (excessDelivered) {
+          destinationCents += authorizedExcessForCompany(
+            paymentBatchSourceItems.map((item: any) => ({
+              companyName: itemCompanyName(item), authorizedExcessCents: authorizedExcessByBatchId.get(item.sourceId) ?? 0,
+            })),
+            company.name,
+          );
         }
         const destError = validateChecksWithinDestination(selected.reduce((sum, s) => sum + s.amountCents, 0), destinationCents, company.name);
         if (destError) throw new RemittanceCheckSelectionError(destError);
@@ -11817,6 +11882,9 @@ app.post("/remittances", requireAuth(async (c: any) => {
     }
     if (e instanceof RemittanceCheckSelectionError) {
       return c.json({ error: e.message, code: "REMITTANCE_CHECKS_INVALID" }, 400);
+    }
+    if (e instanceof RemittanceTotalMismatchError) {
+      return c.json({ error: e.message }, 400);
     }
     // Dos rendiciones con el mismo cheque al mismo tiempo: la segunda choca
     // con el índice único de entregas o con el lock de escritura de la otra.
@@ -12177,7 +12245,7 @@ async function loadCashPeriodPendingSources(pendingBatchIds: number[]): Promise<
   const policyIds = [...new Set(cppRows.map((r) => r.policyId))];
   const rebillingIds = [...new Set(cppRows.map((r) => r.rebillingId).filter((id): id is number => id != null))];
 
-  const [batchRows, splitRows, childRows, policyRows, rebillingRows] = await Promise.all([
+  const [batchRows, splitRows, childRows, policyRows, rebillingRows, adjustmentRows] = await Promise.all([
     db.select().from(paymentBatches).where(inArray(paymentBatches.id, batchIds)).all(),
     db.select().from(paymentBatchSplits).where(inArray(paymentBatchSplits.batchId, batchIds)).orderBy(asc(paymentBatchSplits.id)).all(),
     db.select({
@@ -12195,7 +12263,18 @@ async function loadCashPeriodPendingSources(pendingBatchIds: number[]): Promise<
       ? db.select({ id: rebillings.id, billingStart: rebillings.billingStart, billingEnd: rebillings.billingEnd })
         .from(rebillings).where(inArray(rebillings.id, rebillingIds)).all()
       : Promise.resolve([] as { id: number; billingStart: string; billingEnd: string }[]),
+    // Ajustes por redondeo del cobro: solo para informar el excedente positivo
+    // autorizado (POST /remittances lo recalcula dentro de su transacción).
+    db.select({ paymentBatchId: paymentAmountAdjustments.paymentBatchId, amountCents: paymentAmountAdjustments.amountCents })
+      .from(paymentAmountAdjustments).where(inArray(paymentAmountAdjustments.paymentBatchId, batchIds)).all(),
   ]);
+  const adjustmentsByBatchId = new Map<number, { amountCents: number }[]>();
+  for (const a of adjustmentRows) {
+    if (a.paymentBatchId == null) continue;
+    const arr = adjustmentsByBatchId.get(a.paymentBatchId) ?? [];
+    arr.push({ amountCents: a.amountCents });
+    adjustmentsByBatchId.set(a.paymentBatchId, arr);
+  }
 
   const splitIds = splitRows.map((s) => s.id);
   const checkRows = splitIds.length > 0
@@ -12253,6 +12332,7 @@ async function loadCashPeriodPendingSources(pendingBatchIds: number[]): Promise<
       splits: splitsByBatchId.get(cpp.paymentBatchId) ?? [],
       children: childrenByCashPeriodId.get(cpp.id) ?? [],
       mixedBatch: mixedBatchIds.has(cpp.paymentBatchId),
+      roundingAdjustments: adjustmentsByBatchId.get(cpp.paymentBatchId) ?? [],
       policyNumber: policy?.policyNumber ?? null,
       insuredName: policy?.insuredName ?? null,
       companyName: policy?.companyName ?? null,

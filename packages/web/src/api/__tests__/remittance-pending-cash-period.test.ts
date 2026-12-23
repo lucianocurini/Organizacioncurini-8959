@@ -160,8 +160,11 @@ function findCashItem(list: any[], batchId: number) {
 
 /** Payload de POST /remittances armado EXACTAMENTE con el ítem del listado (lo que hace el modal). */
 function remittanceBodyFor(item: any, breakdownKey = "efectivo") {
+  // Regla definitiva del redondeo positivo autorizado: los medios entregan el
+  // contado contractual más el excedente que informa el listado (0 si no hay).
+  const excessCents = Number(item.cashPeriodPayment?.authorizedRoundingExcessCents ?? 0);
   return {
-    date: "2027-06-20", canal: "directo", paymentBreakdown: { [breakdownKey]: item.amount },
+    date: "2027-06-20", canal: "directo", paymentBreakdown: { [breakdownKey]: (Math.round(item.amount * 100) + excessCents) / 100 },
     items: [{
       source: item.source, sourceId: item.sourceId, amount: item.amount, debtorStatus: "pagado",
       clientName: item.clientName, policyNumber: item.policyNumber, companyName: item.companyName,
