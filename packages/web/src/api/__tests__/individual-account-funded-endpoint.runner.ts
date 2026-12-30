@@ -512,17 +512,19 @@ async function main(): Promise<void> {
     assertEqual(res.status, 400, "sin saldo");
   });
 
-  await check("Z2. cero medios rechazado en flujos tradicionales (POST /payments, lote legacy y lote con titular)", async () => {
+  await check("Z2. cero medios rechazado en flujos tradicionales (POST /payments, lote legacy y lote con titular sin saldo aplicado o con medio en $0)", async () => {
     const s = await scenario({ credit: 10000000 });
     const p = await call("POST", "/payments", { policyId: s.policyId, installmentId: s.installmentId, amount: 100000, paymentDate: PAYMENT_DATE, splits: [], paymentMethod: "" });
     assertEqual(p.status, 400, "POST /payments");
     const legacy = await call("POST", "/payment-batches", { paymentDate: PAYMENT_DATE, items: [{ source: "installment", installmentId: s.installmentId }], splits: [] });
     assertEqual(legacy.status, 400, "lote legacy");
+    // El lote con titular SÍ admite cero medios con saldo aplicado (ver
+    // payment-batch-zero-real-funding): sin saldo aplicado se sigue rechazando.
     const titular = await call("POST", "/payment-batches", {
       paymentDate: PAYMENT_DATE, accountHolderInsuredId: s.insuredId, idempotencyKey: newKey(),
-      items: [{ source: "installment", installmentId: s.installmentId }], splits: [], creditAppliedCents: 10000000,
+      items: [{ source: "installment", installmentId: s.installmentId }], splits: [], creditAppliedCents: 0,
     });
-    assertEqual(titular.status, 400, "lote con titular");
+    assertEqual(titular.status, 400, "lote con titular, cero medios y sin saldo aplicado");
     // Mismo lote con titular y el único medio en $0 (saldo que cubre el 100%): también 400.
     const zeroSplit = await call("POST", "/payment-batches", {
       paymentDate: PAYMENT_DATE, accountHolderInsuredId: s.insuredId, idempotencyKey: newKey(),

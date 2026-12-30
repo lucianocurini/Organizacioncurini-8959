@@ -254,18 +254,59 @@ export function rebalanceSingleSplitForCredit(
   return [{ ...current, amount }];
 }
 
-/**
- * "Cobrar en lote" exige al menos un medio real (POST /payment-batches
- * rechaza cero medios): si el crédito dejó el único medio en $0, se explica
- * eso en vez del error genérico de importe. Solo presentación.
- */
-export const BATCH_REQUIRES_REAL_SPLIT_MESSAGE =
-  "El cobro en lote necesita al menos un medio real mayor a $ 0,00. Para cubrir la cuota completa con saldo a favor, usá \"Imputar pago\".";
+// ─── 6c. Cobro con titular SIN dinero nuevo ──────────────────────────────
+// POST /payment-batches admite splits: [] en modo titular: el total se cierra
+// con saldo a favor (+ deuda autorizada si el saldo no alcanza), nunca con
+// redondeo. Solo se considera "sin dinero nuevo" cuando TODAS las filas de
+// medios están vacías o en $ 0 y no tienen cheques cargados: nunca se descarta
+// en silencio un importe real que el operador haya ingresado (una fila con
+// importe > 0 se manda y se valida como siempre).
 
-export function describeBatchZeroRealSplit(splits: ReadonlyArray<Pick<BatchSplitFormRow, "method" | "amount">>): string | null {
-  if (!isRebalanceableSingleSplit(splits)) return null;
-  const amount = splits[0]!.amount.trim();
-  return amount !== "" && Number(amount) === 0 ? BATCH_REQUIRES_REAL_SPLIT_MESSAGE : null;
+/** true si ninguna fila de medios tiene dinero: todas vacías o en $ 0, sin cheques cargados. */
+export function hasNoRealMoneyRows(splits: ReadonlyArray<Pick<BatchSplitFormRow, "method" | "amount" | "checks">>): boolean {
+  return splits.every((s) => {
+    if (s.method === "cheque" && s.checks.length > 0) return false;
+    const amount = s.amount.trim();
+    if (amount === "") return true;
+    // amountStringToCentsStrict devuelve null para 0: acá se reconoce el cero explícito.
+    const n = Number(amount);
+    return Number.isFinite(n) && n === 0;
+  });
+}
+
+export const ZERO_REAL_MONEY_ROUNDING_MESSAGE =
+  "Sin dinero nuevo no se puede aplicar redondeo: el total se cubre con saldo a favor y, si no alcanza, con deuda autorizada.";
+
+export interface BatchAccountSummary {
+  /** Saldo del titular antes del cobro (con signo). */
+  priorBalanceCents: number;
+  creditAppliedCents: number;
+  /** Dinero nuevo recibido (medios reales). */
+  newMoneyCents: number;
+  /** Deuda nueva autorizada del titular. */
+  authorizedDebtCents: number;
+  /** Sobrante real que pasa a la cuenta del titular. */
+  newCreditCents: number;
+  /** Saldo del titular después del cobro (con signo). */
+  remainingBalanceCents: number;
+}
+
+/**
+ * Resumen de la cuenta del titular para "Cobrar en lote" (solo presentación):
+ * saldo anterior, crédito aplicado, dinero nuevo, deuda autorizada y saldo
+ * restante. Usa el mismo plan que valida el backend; null si no se conoce el
+ * saldo previo.
+ */
+export function computeBatchAccountSummary(plan: AccountHolderFundingPlanResult, priorBalanceCents: number | undefined): BatchAccountSummary | null {
+  if (priorBalanceCents === undefined || !Number.isFinite(priorBalanceCents)) return null;
+  return {
+    priorBalanceCents,
+    creditAppliedCents: plan.creditAppliedCents,
+    newMoneyCents: plan.realSplitsTotalCents,
+    authorizedDebtCents: plan.newSaldoDeudorCents,
+    newCreditCents: plan.newSaldoAFavorCents,
+    remainingBalanceCents: priorBalanceCents - plan.creditAppliedCents - plan.newSaldoDeudorCents + plan.newSaldoAFavorCents,
+  };
 }
 
 function realSplitsCents(splits: ReadonlyArray<Pick<BatchSplitFormRow, "amount">>): number {

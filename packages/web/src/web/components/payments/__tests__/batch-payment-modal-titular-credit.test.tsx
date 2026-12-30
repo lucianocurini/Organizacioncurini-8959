@@ -156,20 +156,23 @@ describe("BatchPaymentModal — crédito del titular con un único medio real", 
     }
   }, TEST_TIMEOUT_MS);
 
-  test("saldo que cubre el 100%: el lote sigue exigiendo un medio real, no envía el medio en $0 y lo explica sin texto inválido", async () => {
+  test("saldo que cubre el 100%: cobro sin dinero nuevo (splits: []), sin medio en $0 en el payload y sin texto inválido", async () => {
     const m = mockFetch(20000000);
     const ui = await renderModal();
     try {
       await ui.selectHolder();
       await ui.setInput(ui.creditInput(), "143014.24");
       expect(ui.splitInputs().map((i) => i.value)).toEqual(["0.00"]);
-      const confirmCheckbox = Array.from(ui.container.querySelectorAll('input[type="checkbox"]')).find((c) => c.parentElement?.textContent?.startsWith("Confirmo el cobro")) as HTMLInputElement | undefined;
-      if (confirmCheckbox) await ui.click(confirmCheckbox);
-      expect(ui.button("Confirmar cobro").disabled).toBe(true);
+      expect(ui.container.querySelector('[data-testid="titular-zero-money-notice"]')).not.toBeNull();
+      const confirmCheckbox = Array.from(ui.container.querySelectorAll('input[type="checkbox"]')).find((c) => c.parentElement?.textContent?.startsWith("Confirmo el cobro")) as HTMLInputElement;
+      await ui.click(confirmCheckbox);
+      expect(ui.button("Confirmar cobro").disabled).toBe(false);
       await ui.click(ui.button("Confirmar cobro"));
-      expect(m.posts.length).toBe(0);
+      expect(m.posts.length).toBe(1);
+      expect(m.posts[0].splits).toEqual([]);
+      expect(m.posts[0].creditAppliedCents).toBe(TOTAL_CENTS);
       const t = ui.text();
-      expect(t).toContain("El cobro en lote necesita al menos un medio real");
+      expect(t).not.toContain("El cobro en lote necesita al menos un medio real");
       expect(t.slice(t.indexOf("Medios de pago"))).not.toMatch(INVALID_TEXT);
     } finally {
       await ui.unmount();
