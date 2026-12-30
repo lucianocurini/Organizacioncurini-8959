@@ -242,11 +242,11 @@ export interface ParseFundingRequestOptions {
   /** Endpoint que recibe el request — entra al fingerprint. Default: POST /payment-batches. */
   endpoint?: FundingRequestEndpoint;
   /**
-   * Solo POST /payments/account-funded: admite `splits: []` (cero medios
-   * reales) en modo titular, siempre que se aplique saldo a favor — el plan
-   * después exige que saldo (+ redondeo/deuda autorizada) cubra el total.
-   * Ningún otro flujo lo habilita: sin esta opción, cero medios se rechaza
-   * igual que siempre (normalizeBatchSplits).
+   * POST /payments/account-funded y POST /payment-batches: admiten `splits: []`
+   * (cero medios reales) en modo titular, siempre que se aplique saldo a favor
+   * — el plan después exige que saldo (+ deuda autorizada; redondeo solo en el
+   * pago individual) cubra el total exacto. Sin titular, cero medios se
+   * rechaza igual que siempre (normalizeBatchSplits).
    */
   allowZeroRealSplits?: boolean;
 }

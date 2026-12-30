@@ -44,7 +44,7 @@ const EXPECTED_CHECKS = [
   "C5. lote con titular: misma regla (saldo sin agotar + deuda → 400)",
   "C6. lote legacy: saldo_deudor con saldo a favor disponible → 409 CREDIT_AVAILABLE_BEFORE_DEBT; sin saldo → 201",
   "Z1. cero medios sin saldo aplicado → 400",
-  "Z2. cero medios rechazado en flujos tradicionales (POST /payments, lote legacy y lote con titular)",
+  "Z2. cero medios rechazado en flujos tradicionales (POST /payments, lote legacy y lote con titular sin saldo aplicado o con medio en $0)",
   "T1. accountHolderInsuredId en el body → 400; campos desconocidos → 400; titular derivado de la póliza",
   "R1. POST /payments y PUT /payments/:id rechazan campos de financiación",
   "I1. doble clic (dos requests simultáneos con la misma clave) → un solo cobro, misma respuesta",

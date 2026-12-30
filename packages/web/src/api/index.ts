@@ -3453,12 +3453,17 @@ app.get("/installments/collectability-diagnostics", requireAdmin(async (c: any) 
 app.post("/payment-batches", requireAuth(async (c: any) => {
   const user = c.get("user");
   const body = await c.req.json();
-  return createPaymentBatchFromBody(c, user, body, { endpoint: PAYMENT_BATCHES_ENDPOINT, allowZeroRealSplits: false });
+  // Lote con titular SIN dinero nuevo (splits: []): parseFundingRequest solo
+  // lo admite en modo titular con saldo a favor aplicado, y el plan de
+  // financiación exige la igualdad exacta total = crédito aplicado + deuda
+  // autorizada. Sin redondeo sin medios reales (ver createPaymentBatchFromBody).
+  // Sin titular, cero medios se sigue rechazando igual que antes.
+  return createPaymentBatchFromBody(c, user, body, { endpoint: PAYMENT_BATCHES_ENDPOINT, allowZeroRealSplits: true });
 }));
 
 // Opciones del flujo compartido de creación de cobros por lote — POST
-// /payment-batches (sin cambios de comportamiento: allowZeroRealSplits=false)
-// y POST /payments/account-funded (pago individual con saldo, siempre modo
+// /payment-batches (cero medios solo con titular y saldo aplicado, sin
+// redondeo) y POST /payments/account-funded (pago individual con saldo, siempre modo
 // titular, persistido como lote de un ítem y registrado con su propio
 // endpoint de idempotencia).
 interface CreatePaymentBatchOptions {
@@ -3510,6 +3515,16 @@ async function createPaymentBatchFromBody(c: any, user: any, body: any, options:
   // siempre resuelve el titular desde la póliza) — defensivo.
   if (options.endpoint === ACCOUNT_FUNDED_PAYMENT_ENDPOINT && mode !== "titular") {
     return c.json({ error: "El pago individual con saldo requiere el titular de la póliza." }, 400);
+  }
+  // "Cobrar en lote" sin medios reales: el redondeo absorbido por la oficina
+  // solo existe con dinero real de por medio — sin medios, el total se cierra
+  // únicamente con saldo a favor y deuda autorizada. ("Imputar pago" conserva
+  // sus reglas, sin cambios.)
+  if (options.endpoint === PAYMENT_BATCHES_ENDPOINT && splitsWithChecks.length === 0 && parsed.dto.roundingCoverageCents > 0) {
+    return c.json({
+      error: "Sin medios reales no se puede aplicar redondeo: el total debe cubrirse con saldo a favor y, si falta, con deuda autorizada.",
+      code: "ZERO_REAL_SPLITS_ROUNDING_NOT_ALLOWED",
+    }, 400);
   }
 
   // Etapa 1B-3-E — replay temprano (ANTES de "el titular debe existir", de

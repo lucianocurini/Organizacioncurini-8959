@@ -39,7 +39,8 @@ import {
   emptyTitularFormState, selectAccountHolder, clearAccountHolder, setDebtAuthorized,
   parseNonNegativeCentsInput, validateTitularEconomicFields, computeTitularPreview, buildTitularPayloadInput,
   computeTitularEconomicFingerprint, generateIdempotencyKey, buildTitularSummaryLines,
-  isRebalanceableSingleSplit, rebalanceSingleSplitForCredit, describeBatchZeroRealSplit,
+  isRebalanceableSingleSplit, rebalanceSingleSplitForCredit,
+  hasNoRealMoneyRows, ZERO_REAL_MONEY_ROUNDING_MESSAGE, computeBatchAccountSummary,
   MAX_ROUNDING_ADJUSTMENT_CENTS,
 } from "@/lib/payment-batch-titular-form";
 import { summarizeTitularBatchFunding, buildTitularBatchFundingLines } from "../../lib/payment-batch-titular-detail";
@@ -982,6 +983,14 @@ export function BatchPaymentModal({
   const titularFieldsValidation = isTitularMode ? validateTitularEconomicFields(titular, titularAvailableCreditCents) : null;
   const titularCreditAppliedCents = parseNonNegativeCentsInput(titular.creditAppliedInput) ?? 0;
   const titularRoundingCoverageCents = parseNonNegativeCentsInput(titular.roundingCoverageInput) ?? 0;
+  // Cobro con titular sin dinero nuevo: todas las filas de medios vacías o en
+  // $ 0 (sin cheques). Se manda splits: [] y el total se cierra con saldo a
+  // favor (+ deuda autorizada). Una fila con importe real nunca se descarta:
+  // en ese caso se valida y se manda como siempre.
+  const titularZeroRealMoney = isTitularMode && !cashItem && hasNoRealMoneyRows(splits);
+  const effectiveValidation = titularZeroRealMoney ? { ...validation, valid: true, errorMessage: null } : validation;
+  const titularZeroMoneyRoundingError = titularZeroRealMoney && (parseNonNegativeCentsInput(titular.roundingCoverageInput) ?? 0) > 0
+    ? ZERO_REAL_MONEY_ROUNDING_MESSAGE : null;
   const titularPreview = isTitularMode
     ? computeTitularPreview({
         targetCents, splits, creditAppliedCents: titularCreditAppliedCents, roundingCoverageCents: titularRoundingCoverageCents,
@@ -1090,8 +1099,8 @@ export function BatchPaymentModal({
     // backend, index.ts, sección PAYMENT BATCHES).
     if (submissionLock || submitting) return;
     submissionLock = true;
-    if (!validation.valid) {
-      toast.error(validation.errorMessage ?? "Revisá los medios de pago.");
+    if (!effectiveValidation.valid) {
+      toast.error(effectiveValidation.errorMessage ?? "Revisá los medios de pago.");
       submissionLock = false;
       return;
     }
@@ -1144,6 +1153,10 @@ export function BatchPaymentModal({
       toast.error(titularFieldsValidation?.errorMessage ?? "Revisá los datos del titular.");
       return;
     }
+    if (titularZeroMoneyRoundingError) {
+      toast.error(titularZeroMoneyRoundingError);
+      return;
+    }
     if (!titularPreview?.ok) {
       toast.error(titularPreview?.errorMessage ?? "No se pudo calcular el cierre del cobro con titular.");
       return;
@@ -1162,7 +1175,10 @@ export function BatchPaymentModal({
     setSubmitting(true);
     try {
       const payload = buildPaymentBatchPayload({
-        paymentDate, cart, splits, notes: notes || null,
+        paymentDate, cart,
+        // Sin dinero nuevo: cero medios reales (las filas vacías o en $ 0 no son dinero).
+        splits: titularZeroRealMoney ? [] : splits,
+        notes: notes || null,
         confirmPossibleDuplicates: titularDuplicateWarning,
         titular: buildTitularPayloadInput({
           accountHolderInsuredId: holder.insuredId,
@@ -1196,7 +1212,7 @@ export function BatchPaymentModal({
   // debe coincidir exacto con lo imputado — sin saldos ni redondeo.
   const cashExactValid = !cashItem || difference.kind === "exacto";
   const legacyValid = validation.valid && (cashItem ? cashExactValid : differenceValidation.valid);
-  const titularValid = validation.valid && !titularBalanceLoading && titularBalance != null && !!titularFieldsValidation?.valid && !!titularPreview?.ok && titularConfirmed;
+  const titularValid = effectiveValidation.valid && !titularZeroMoneyRoundingError && !titularBalanceLoading && titularBalance != null && !!titularFieldsValidation?.valid && !!titularPreview?.ok && titularConfirmed;
   const disabled = isBatchSubmitDisabled(
     submitting,
     (isTitularMode && !cashItem ? titularValid : legacyValid) && cartCollectability.canConfirm && cartPolicyCollectability.canConfirm && cashCanConfirm,
@@ -1379,9 +1395,12 @@ export function BatchPaymentModal({
                 <span className="text-amber-400">Diferencia: {formatCurrencyCents(totals.diferenciaCents)}</span>
               )}
             </div>
-            {validation.errorMessage && (
-              <p className="mt-2 text-xs text-red-400">
-                {(isTitularMode ? describeBatchZeroRealSplit(splits) : null) ?? validation.errorMessage}
+            {effectiveValidation.errorMessage && (
+              <p className="mt-2 text-xs text-red-400">{effectiveValidation.errorMessage}</p>
+            )}
+            {titularZeroRealMoney && (
+              <p className="mt-2 text-xs text-emerald-300" data-testid="titular-zero-money-notice">
+                Sin dinero nuevo: el total se cubre con el saldo a favor del titular{titular.debtAuthorized ? " y la deuda autorizada" : ""}. No se registran medios de pago.
               </p>
             )}
 
@@ -1586,6 +1605,9 @@ export function BatchPaymentModal({
                 {titularFieldsValidation && !titularFieldsValidation.valid && (
                   <p className="text-xs text-red-400">{titularFieldsValidation.errorMessage}</p>
                 )}
+                {titularZeroMoneyRoundingError && (
+                  <p className="text-xs text-red-400" data-testid="titular-zero-money-rounding-error">{titularZeroMoneyRoundingError}</p>
+                )}
 
                 {titularFieldsValidation?.valid && titularPreview && (
                   titularPreview.ok ? (
@@ -1607,6 +1629,31 @@ export function BatchPaymentModal({
                     <p className="text-xs text-amber-300">{titularPreview.errorMessage}</p>
                   )
                 )}
+
+                {/* Cuenta del titular: saldo anterior → crédito, dinero nuevo y deuda → saldo restante. */}
+                {titularFieldsValidation?.valid && titularPreview?.ok && (() => {
+                  const acc = computeBatchAccountSummary(titularPreview.plan, titularBalance?.balanceCents);
+                  if (!acc) return null;
+                  const rows: Array<{ id: string; label: string; cents: number; tone: string }> = [
+                    { id: "prior", label: "Saldo anterior del titular", cents: acc.priorBalanceCents, tone: acc.priorBalanceCents < 0 ? "text-red-400" : "text-white" },
+                    { id: "credit", label: "Crédito aplicado", cents: acc.creditAppliedCents, tone: "text-emerald-400" },
+                    { id: "new-money", label: "Dinero nuevo recibido", cents: acc.newMoneyCents, tone: "text-white" },
+                    { id: "debt", label: "Deuda autorizada", cents: acc.authorizedDebtCents, tone: acc.authorizedDebtCents > 0 ? "text-red-400" : "text-white" },
+                    ...(acc.newCreditCents > 0 ? [{ id: "new-credit", label: "Sobrante a cuenta corriente", cents: acc.newCreditCents, tone: "text-emerald-400" }] : []),
+                    { id: "remaining", label: "Saldo restante del titular", cents: acc.remainingBalanceCents, tone: acc.remainingBalanceCents < 0 ? "text-red-400" : "text-white" },
+                  ];
+                  return (
+                    <div className="bg-white/5 border border-white/10 rounded-lg p-3 space-y-1" data-testid="titular-account-summary">
+                      <p className="text-[11px] text-white/40 uppercase tracking-wider mb-1">Cuenta del titular</p>
+                      {rows.map((r) => (
+                        <div key={r.id} className="flex justify-between text-xs">
+                          <span className="text-white/60">{r.label}</span>
+                          <span className={cn("font-mono", r.tone)} data-testid={`titular-account-${r.id}`}>{formatCurrencyCents(r.cents)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
 
                 {titularDuplicateWarning && (
                   <div className="flex items-start gap-2 px-3 py-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-amber-300">
